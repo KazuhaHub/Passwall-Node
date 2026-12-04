@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,6 +59,17 @@ type Options struct {
 	OnUnexpectedExit func(error)
 	RetryMin         time.Duration
 	RetryMax         time.Duration
+	// StableAfter is how long a child must stay up before the restart backoff is
+	// forgotten. A start that merely survives StartGrace proves nothing: a core
+	// that dies seconds later (killed for memory, crashing on its first
+	// connection) would otherwise be restarted after RetryMin forever. Zero means
+	// the 30 second default.
+	StableAfter time.Duration
+	// NewTimer and Rand exist so tests can drive the restart wait without
+	// sleeping; nil means time.NewTimer and math/rand/v2. Rand(n) returns a
+	// value in [0, n).
+	NewTimer func(time.Duration) *time.Timer
+	Rand     func(n int64) int64
 	// RequireInitialConfigDigest makes restart fail closed: current.json is
 	// started only when its digest equals the last deployment durably confirmed
 	// by the runtime. A stale/tampered or crash-orphaned file is retained for
@@ -150,6 +162,15 @@ func NewSupervisor(options Options) (*Supervisor, error) {
 	}
 	if options.RetryMax < options.RetryMin {
 		return nil, errors.New("maximum retry delay is below minimum retry delay")
+	}
+	if options.StableAfter <= 0 {
+		options.StableAfter = 30 * time.Second
+	}
+	if options.NewTimer == nil {
+		options.NewTimer = time.NewTimer
+	}
+	if options.Rand == nil {
+		options.Rand = rand.Int64N
 	}
 	if options.RequireInitialConfigDigest && options.InitialConfigDigest != "" {
 		decoded, err := hex.DecodeString(options.InitialConfigDigest)
@@ -338,13 +359,22 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 	}
 
 	var child *managedProcess
+	// retryDelay is the nominal wait before the next restart attempt after the
+	// core died on its own. It is forgotten (reset to RetryMin) only when a child
+	// is seen to have stayed up for StableAfter, never merely because a start
+	// succeeded: start returns once the child survives StartGrace, which a core
+	// that crashes on its first connection does easily.
 	retryDelay := s.options.RetryMin
+	// childSince is when the current child was last seen to start; it is only
+	// meaningful while child != nil. It is refreshed whenever the child changes
+	// identity, including a deployment replacing it.
+	var childSince time.Time
 	for {
 		if child == nil && len(current.Config) != 0 {
 			started, startErr := s.start(ctx, ctx, currentEngine, currentBinary, configPath)
 			if startErr == nil {
 				child = started
-				retryDelay = s.options.RetryMin
+				childSince = s.options.Now()
 				s.setRunning("")
 			} else if ctx.Err() == nil {
 				s.setDegraded(fmt.Sprintf("start core: %v", startErr))
@@ -363,7 +393,7 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 			var retry <-chan time.Time
 			var timer *time.Timer
 			if len(current.Config) != 0 {
-				timer = time.NewTimer(retryDelay)
+				timer = s.options.NewTimer(jitterDelay(retryDelay, s.options.Rand))
 				retry = timer.C
 			}
 			select {
@@ -376,7 +406,14 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 				if timer != nil {
 					timer.Stop()
 				}
+				before := deployed{current.Digest, currentEngine, currentVersion}
 				current, currentEngine, currentBinary, currentVersion, child = s.handleApply(ctx, request, current, currentEngine, currentBinary, currentVersion, child, configPath)
+				if child != nil {
+					childSince = s.options.Now()
+					if before != (deployed{current.Digest, currentEngine, currentVersion}) {
+						retryDelay = s.options.RetryMin
+					}
+				}
 			case <-retry:
 				retryDelay = nextBackoff(retryDelay, s.options.RetryMax)
 			}
@@ -387,9 +424,27 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 		case <-ctx.Done():
 			continue
 		case request := <-s.apply:
+			previous := child
+			before := deployed{current.Digest, currentEngine, currentVersion}
 			current, currentEngine, currentBinary, currentVersion, child = s.handleApply(ctx, request, current, currentEngine, currentBinary, currentVersion, child, configPath)
+			if child != nil && child != previous {
+				// A deployment replaced the child: its uptime starts over, and the
+				// restart neither waits nor counts as a crash. A different artifact
+				// is also a new trial, see deployed.
+				childSince = s.options.Now()
+				if before != (deployed{current.Digest, currentEngine, currentVersion}) {
+					retryDelay = s.options.RetryMin
+				}
+			}
 		case exitErr := <-child.done:
+			// Only a child that died without being asked to is seen here: every
+			// deliberate stop (a deployment, a rollback, shutdown) goes through
+			// stop() inside handleApply or the ctx branch and never reaches this
+			// receive. That is also what keeps deployments out of the backoff.
 			child = nil
+			if s.options.Now().Sub(childSince) >= s.options.StableAfter {
+				retryDelay = s.options.RetryMin
+			}
 			if ctx.Err() == nil {
 				s.noteUnexpectedExit(exitErr)
 			}
@@ -398,7 +453,7 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 			// naming a process the kernel is free to recycle.
 			s.clearHandle()
 			s.setDegraded("core exited: " + processExitDetail(exitErr))
-			timer := time.NewTimer(retryDelay)
+			timer := s.options.NewTimer(jitterDelay(retryDelay, s.options.Rand))
 			select {
 			case <-ctx.Done():
 				if !timer.Stop() {
@@ -408,15 +463,35 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 				if !timer.Stop() {
 					<-timer.C
 				}
+				before := deployed{current.Digest, currentEngine, currentVersion}
 				current, currentEngine, currentBinary, currentVersion, child = s.handleApply(ctx, request, current, currentEngine, currentBinary, currentVersion, child, configPath)
 				if child != nil {
-					retryDelay = s.options.RetryMin
+					// The interrupted wait never elapsed, so a redeployment of the
+					// same artifact leaves retryDelay alone: resetting it would hand
+					// a flapping core a free fast restart on every sync round.
+					childSince = s.options.Now()
+					if before != (deployed{current.Digest, currentEngine, currentVersion}) {
+						retryDelay = s.options.RetryMin
+					}
 				}
 			case <-timer.C:
 				retryDelay = nextBackoff(retryDelay, s.options.RetryMax)
 			}
 		}
 	}
+}
+
+// deployed identifies what the supervisor is running, for one question only:
+// did an apply put something DIFFERENT in place? The backoff is evidence about
+// one artifact on one core build. A new artifact (the operator fixed the
+// configuration, or the panel pushed a roster change) is a new trial and starts
+// again at RetryMin; otherwise one early crash of a freshly fixed core would
+// wait out the maximum its broken predecessor earned. Re-applying the SAME
+// artifact proves nothing and forgives nothing, which matters because the
+// runtime does exactly that on every sync round while the core is degraded.
+// A rolled-back apply leaves the old identity in place, so it does not reset.
+type deployed struct {
+	digest, engine, version string
 }
 
 func (s *Supervisor) handleApply(
@@ -884,6 +959,20 @@ func readRegularFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
 	return os.ReadFile(path)
+}
+
+// jitterDelay is "equal jitter": half the delay is kept as a floor and the
+// other half is randomised, so the wait lies in [delay/2, delay). A fleet of
+// nodes whose cores died together (a shared bad config push, a host-wide memory
+// squeeze) would otherwise restart in lockstep and hit the same upstream limit
+// again at the same instant, while a floor of delay/2 keeps the backoff from
+// collapsing toward zero the way full jitter can.
+func jitterDelay(delay time.Duration, draw func(int64) int64) time.Duration {
+	half := int64(delay / 2)
+	if half <= 0 {
+		return delay
+	}
+	return time.Duration(half + draw(half))
 }
 
 func nextBackoff(current, maximum time.Duration) time.Duration {
