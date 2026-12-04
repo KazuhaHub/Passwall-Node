@@ -3,8 +3,10 @@ package agent
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"errors"
 	"fmt"
 	"math/big"
+	"math/rand/v2"
 	"time"
 
 	"github.com/KazuhaHub/passwall-protocol/protocol"
@@ -13,6 +15,16 @@ import (
 const (
 	defaultPollInterval = time.Duration(protocol.DefaultNextPollSeconds) * time.Second
 	maxFailureBackoff   = 30 * time.Second
+	// maxRetryAfter bounds how long a panel-supplied Retry-After may park a
+	// node. It stays below the panel's offline window (3 polls, 90 s at the
+	// default 30 s poll), so a node told to back off is not shown as offline.
+	// Sync rounds are also what drive local quota-gate enforcement (Observe,
+	// GateChanged, Converge), so the loop must not go quiet for long: a bad or
+	// hostile header must not delay gating either.
+	maxRetryAfter = time.Minute
+	// jitterFraction is the share of a Retry-After wait added as random spread,
+	// so agents handed the same value do not all return in the same instant.
+	jitterFraction = 0.10
 )
 
 // Runner owns the steady-state cadence. Wake is buffered and coalescing: ten
@@ -22,6 +34,11 @@ type Runner struct {
 	wake         chan struct{}
 	now          func() time.Time
 	onError      func(error)
+	// random yields [0,1) and newTimer starts a wait (returning its channel and
+	// a stop func); both are injectable so tests neither sleep nor depend on
+	// real randomness.
+	random   func() float64
+	newTimer func(time.Duration) (<-chan time.Time, func() bool)
 }
 
 type RunnerOptions struct {
@@ -41,6 +58,11 @@ func NewRunner(synchronizer Synchronizer, options RunnerOptions) (*Runner, error
 		wake:         make(chan struct{}, 1),
 		now:          time.Now,
 		onError:      onError,
+		random:       rand.Float64,
+		newTimer: func(d time.Duration) (<-chan time.Time, func() bool) {
+			timer := time.NewTimer(d)
+			return timer.C, timer.Stop
+		},
 	}, nil
 }
 
@@ -61,18 +83,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	)
 	for {
 		if delay > 0 {
-			timer := time.NewTimer(delay)
+			fired, stop := r.newTimer(delay)
 			select {
 			case <-ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
+				stop()
 				return nil
 			case <-r.wake:
-				if !timer.Stop() {
-					<-timer.C
-				}
-			case <-timer.C:
+				// A wake (a task result is ready) ends ANY wait early, a
+				// Retry-After wait included, exactly as it always ended the
+				// failure backoff.
+				stop()
+			case <-fired:
 			}
 		}
 
@@ -96,7 +117,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 			r.onError(err)
 			failures++
-			delay = failureBackoff(failures)
+			delay = r.failureDelay(err, failures)
 			continue
 		}
 		failures = 0
@@ -108,6 +129,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			delay = 0
 			continue
 		}
+		// Exactly what the panel asked for: it judges other agents' coverage
+		// against the exact full-report period, so a lengthened poll would make
+		// its "stale" tag flap.
 		delay = pollInterval(result.Envelope.NextPollSeconds)
 	}
 }
@@ -140,4 +164,22 @@ func failureBackoff(failures int) time.Duration {
 		return ceiling
 	}
 	return half + time.Duration(n.Int64())
+}
+
+// failureDelay is the wait after a failed round. The local backoff is always
+// computed (it is what network errors and header-less statuses get, unchanged);
+// when the panel asked for a longer pause the larger of the two wins, capped by
+// maxRetryAfter, with up to jitterFraction added so agents handed the same
+// Retry-After do not all come back in the same instant.
+func (r *Runner) failureDelay(err error, failures int) time.Duration {
+	backoff := failureBackoff(failures)
+	var statusErr *SyncStatusError
+	if !errors.As(err, &statusErr) || statusErr.RetryAfter <= 0 {
+		return backoff
+	}
+	asked := min(statusErr.RetryAfter, maxRetryAfter)
+	if asked <= backoff {
+		return backoff
+	}
+	return asked + time.Duration(float64(asked)*jitterFraction*r.random())
 }

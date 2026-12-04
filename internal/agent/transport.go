@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,7 +74,8 @@ type HTTPOptions struct {
 	// then does the syncer send Accept-Encoding: gzip, accept a gzip response
 	// and, once the panel advertises it, compress requests.
 	SyncGzip bool
-	// Now is the clock of the compression cooldown; time.Now when nil.
+	// Now is the clock of the compression cooldown and of HTTP-date Retry-After
+	// values; time.Now when nil.
 	Now func() time.Time
 }
 
@@ -87,6 +89,7 @@ type HTTPSyncer struct {
 	gzipDeclared     bool
 	mu               sync.Mutex // guards compression
 	compression      *protocol.SyncCompression
+	now              func() time.Time
 }
 
 func NewHTTPSyncer(endpoint string, options HTTPOptions) (*HTTPSyncer, error) {
@@ -151,7 +154,12 @@ func NewHTTPSyncer(endpoint string, options HTTPOptions) (*HTTPSyncer, error) {
 	if userAgent == "" {
 		userAgent = "passwall-node/dev"
 	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
 	return &HTTPSyncer{
+		now:      now,
 		endpoint: u, client: client, signer: options.Signer,
 		maxResponseBytes: maxResponseBytes, userAgent: userAgent,
 		stats: options.Stats, gzipDeclared: options.SyncGzip,
@@ -204,8 +212,14 @@ func (s *HTTPSyncer) Sync(ctx context.Context, report protocol.NodeReport) (prot
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		detail := readErrorBody(response)
-		return protocol.SyncResponse{}, fmt.Errorf("sync response status %d: %s", response.StatusCode, detail)
+		// Built from the FINAL response only: when a gzip body was rejected and
+		// resent plain, the first answer's Retry-After describes a request that
+		// no longer exists.
+		return protocol.SyncResponse{}, &SyncStatusError{
+			StatusCode: response.StatusCode,
+			Detail:     readErrorBody(response),
+			RetryAfter: parseRetryAfter(response.Header.Get("Retry-After"), s.now()),
+		}
 	}
 
 	responseEncoding, err := protocol.SyncEncodingFromHeaders(response.Header.Values(protocol.SyncContentEncodingHeader))
@@ -245,6 +259,63 @@ func (s *HTTPSyncer) Sync(ctx context.Context, report protocol.NodeReport) (prot
 		return protocol.SyncResponse{}, fmt.Errorf("decode sync response trailing data: %w", err)
 	}
 	return syncResponse, nil
+}
+
+// SyncStatusError is a non-200 sync answer. It keeps the status and the
+// panel's Retry-After as data so the run loop can honour a panel that asks for
+// backoff (503 with full decode slots, 429 under resource exhaustion); the text
+// is unchanged from the untyped error it replaces, so logs do not regress.
+type SyncStatusError struct {
+	StatusCode int
+	Detail     string
+	// RetryAfter is the panel's requested wait, zero when the header was absent
+	// or unusable. A garbage value must read as "no hint", never as a pause.
+	RetryAfter time.Duration
+}
+
+func (e *SyncStatusError) Error() string {
+	return fmt.Sprintf("sync response status %d: %s", e.StatusCode, e.Detail)
+}
+
+// maxParsedRetryAfter bounds what parseRetryAfter will multiply into a
+// Duration, so an absurd header cannot overflow it; the run loop applies its
+// own, much lower, cap.
+const maxParsedRetryAfter = 365 * 24 * 3600
+
+// parseRetryAfter reads a Retry-After value in either RFC 9110 form:
+// delta-seconds (digits only) or an HTTP-date, the latter measured against now.
+// Anything else, and any non-positive result, yields zero.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if value[0] >= '0' && value[0] <= '9' {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			// All digits but out of range is "very long", not garbage.
+			if errors.Is(err, strconv.ErrRange) {
+				seconds = maxParsedRetryAfter
+			} else {
+				return 0
+			}
+		}
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > maxParsedRetryAfter {
+			seconds = maxParsedRetryAfter
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	at, err := http.ParseTime(value)
+	if err != nil {
+		return 0
+	}
+	if wait := at.Sub(now); wait > 0 {
+		return wait
+	}
+	return 0
 }
 
 // send issues one request. encoding is "" for a plain body or gzip for a body
