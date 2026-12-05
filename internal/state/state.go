@@ -134,9 +134,11 @@ type ClientRuntime struct {
 	CounterEpoch uint64
 	// RawUpBytes and RawDownBytes are the last sample read from the core
 	// process ProcessEpoch names. They are local bookkeeping, never reported.
+	// ProcessFinished says that sample is the process's final total.
 	RawUpBytes              int64
 	RawDownBytes            int64
 	ProcessEpoch            uint64
+	ProcessFinished         bool
 	LiveIPs                 []string
 	Gate                    protocol.GateState
 	BaselineBytes           *int64
@@ -186,7 +188,9 @@ type ListenerRuntime struct {
 	RawUpBytes   int64
 	RawDownBytes int64
 	ProcessEpoch uint64
-	UpdatedAtMS  int64
+	// ProcessFinished: see ClientRuntime.
+	ProcessFinished bool
+	UpdatedAtMS     int64
 }
 
 type ListenerCounterUpdate struct {

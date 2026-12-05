@@ -203,7 +203,7 @@ type telemetryMapping struct {
 }
 
 func (t *Telemetry) confirmedMapping(ctx context.Context, status agentcore.Status) (state.CoreDeployment, telemetryMapping, error) {
-	if status.Engine != "sing-box" || status.Version == "" || status.BinaryPath == "" || status.ConfigDigest == "" || status.LastChangedAt.IsZero() {
+	if status.Engine != "sing-box" || status.Version == "" || status.BinaryPath == "" || status.ConfigDigest == "" || status.StartedAt.IsZero() {
 		return state.CoreDeployment{}, telemetryMapping{}, errors.New("running sing-box status is incomplete")
 	}
 	deployment, err := t.store.CoreDeployment(ctx)
@@ -499,9 +499,12 @@ func assembleSingBoxCounters(_ state.CoreDeployment, mapping telemetryMapping, s
 	return result
 }
 
+// processIdentity names one core process, from what a launch fixes and not
+// from the status's last change. See the Xray telemetry's function of the
+// same name.
 func processIdentity(status agentcore.Status) string {
 	return fmt.Sprintf("%s|%s|%s|%s|%d|%d", status.Engine, status.Version, status.BinaryPath,
-		status.ConfigDigest, status.RestartCount, status.LastChangedAt.UnixNano())
+		status.ConfigDigest, status.RestartCount, status.StartedAt.UnixNano())
 }
 
 func firstPositive(values ...int64) int64 {

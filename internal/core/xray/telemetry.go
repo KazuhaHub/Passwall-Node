@@ -75,7 +75,7 @@ func (t *Telemetry) Collect(ctx context.Context) (agentcore.Counters, error) {
 	if status.Engine != "xray" {
 		return agentcore.Counters{}, fmt.Errorf("running core engine is %q, not xray", status.Engine)
 	}
-	if status.Version == "" || status.BinaryPath == "" || status.ConfigDigest == "" || status.LastChangedAt.IsZero() {
+	if status.Version == "" || status.BinaryPath == "" || status.ConfigDigest == "" || status.StartedAt.IsZero() {
 		return agentcore.Counters{}, errors.New("running Xray status is incomplete")
 	}
 	deployment, err := t.store.CoreDeployment(ctx)
@@ -145,9 +145,13 @@ func (t *Telemetry) Collect(ctx context.Context) (agentcore.Counters, error) {
 	return counters, nil
 }
 
+// processIdentity names one core process. It is built from what a launch
+// fixes, not from the status's last change: the status of a running process
+// changes (a stop that failed marks it degraded), and a new identity for the
+// same process would add its whole counter to the totals again.
 func processIdentity(status agentcore.Status) string {
 	return fmt.Sprintf("%s|%s|%s|%d|%d", status.Version, status.BinaryPath, status.ConfigDigest,
-		status.RestartCount, status.LastChangedAt.UnixNano())
+		status.RestartCount, status.StartedAt.UnixNano())
 }
 
 func (t *Telemetry) command(ctx context.Context, binary string, args ...string) ([]byte, error) {

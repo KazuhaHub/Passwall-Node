@@ -89,6 +89,7 @@ func (s *Store) ensureCounterLedger(ctx context.Context) error {
 			raw_up_bytes INTEGER NOT NULL CHECK (raw_up_bytes >= 0),
 			raw_down_bytes INTEGER NOT NULL CHECK (raw_down_bytes >= 0),
 			process_epoch BLOB NOT NULL CHECK (length(process_epoch) = 8),
+			finished INTEGER NOT NULL DEFAULT 0 CHECK (finished IN (0, 1)),
 			PRIMARY KEY (kind, object_key)
 		) STRICT`); err != nil {
 		return fmt.Errorf("create counter ledger: %w", err)
@@ -104,11 +105,22 @@ func (s *Store) ensureCounterLedger(ctx context.Context) error {
 // that process is measured against. CounterEpoch is the epoch the row is
 // reported under: the process epoch of its first sample, and never changed
 // afterwards, so that a core restart is not a counter reset to the panel.
+//
+// Finished says that RawUp and RawDown are the last word of their process: its
+// journal was closed and added in full. A sample of that process that arrives
+// afterwards was read before the journal closed. It is stale, not a rollback.
 type counterRow struct {
 	Up, Down       int64
 	RawUp, RawDown int64
 	CounterEpoch   uint64
 	ProcessEpoch   uint64
+	Finished       bool
+}
+
+// staleSample reports whether a sample belongs to a process whose final total
+// the row already holds.
+func (row counterRow) staleSample(processEpoch uint64) bool {
+	return row.Finished && processEpoch == row.ProcessEpoch
 }
 
 // ledgerRow joins a row's reported counters with its ledger entry.
@@ -120,7 +132,7 @@ type counterRow struct {
 // last raw sample of the process its epoch names. An entry left behind by a
 // row that such a binary deleted and a later roster created again is ignored
 // the same way, because a row that was never sampled has no epoch.
-func ledgerRow(up, down int64, counterEpoch uint64, rawUp, rawDown sql.NullInt64, processEpoch []byte) (counterRow, error) {
+func ledgerRow(up, down int64, counterEpoch uint64, rawUp, rawDown sql.NullInt64, processEpoch []byte, finished sql.NullInt64) (counterRow, error) {
 	row := counterRow{Up: up, Down: down, RawUp: up, RawDown: down, CounterEpoch: counterEpoch, ProcessEpoch: counterEpoch}
 	if !rawUp.Valid || !rawDown.Valid || counterEpoch == 0 {
 		return row, nil
@@ -133,17 +145,22 @@ func ledgerRow(up, down int64, counterEpoch uint64, rawUp, rawDown sql.NullInt64
 		return row, nil
 	}
 	row.RawUp, row.RawDown, row.ProcessEpoch = rawUp.Int64, rawDown.Int64, epoch
+	row.Finished = finished.Valid && finished.Int64 != 0
 	return row, nil
 }
 
 func saveCounterLedger(ctx context.Context, tx *sql.Tx, kind, key string, row counterRow) error {
+	finished := 0
+	if row.Finished {
+		finished = 1
+	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO counter_ledger (kind, object_key, raw_up_bytes, raw_down_bytes, process_epoch)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO counter_ledger (kind, object_key, raw_up_bytes, raw_down_bytes, process_epoch, finished)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(kind, object_key) DO UPDATE SET
 			raw_up_bytes = excluded.raw_up_bytes, raw_down_bytes = excluded.raw_down_bytes,
-			process_epoch = excluded.process_epoch`,
-		kind, key, row.RawUp, row.RawDown, encodeUint64(row.ProcessEpoch))
+			process_epoch = excluded.process_epoch, finished = excluded.finished`,
+		kind, key, row.RawUp, row.RawDown, encodeUint64(row.ProcessEpoch), finished)
 	return err
 }
 

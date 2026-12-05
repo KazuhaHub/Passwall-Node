@@ -298,12 +298,12 @@ func foldCoreTrafficTail(ctx context.Context, tx *sql.Tx, identity string) error
 		for _, item := range totals {
 			var up, down int64
 			var counterEpoch, rowProcessEpoch []byte
-			var rawUp, rawDown sql.NullInt64
+			var rawUp, rawDown, finished sql.NullInt64
 			err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-				SELECT up_bytes, down_bytes, counter_epoch, raw_up_bytes, raw_down_bytes, process_epoch
+				SELECT up_bytes, down_bytes, counter_epoch, raw_up_bytes, raw_down_bytes, process_epoch, finished
 				FROM %s LEFT JOIN counter_ledger ON kind = ? AND object_key = %s
 				WHERE %s = ?`, table, keyColumn, keyColumn), kind, item.key).
-				Scan(&up, &down, &counterEpoch, &rawUp, &rawDown, &rowProcessEpoch)
+				Scan(&up, &down, &counterEpoch, &rawUp, &rawDown, &rowProcessEpoch, &finished)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue // the object left the node; nothing reports it any more
 			}
@@ -314,7 +314,7 @@ func foldCoreTrafficTail(ctx context.Context, tx *sql.Tx, identity string) error
 			if err != nil {
 				return err
 			}
-			row, err := ledgerRow(up, down, reported, rawUp, rawDown, rowProcessEpoch)
+			row, err := ledgerRow(up, down, reported, rawUp, rawDown, rowProcessEpoch, finished)
 			if err != nil {
 				return err
 			}
@@ -325,11 +325,15 @@ func foldCoreTrafficTail(ctx context.Context, tx *sql.Tx, identity string) error
 			}
 			folded, err := foldSample(row, item.up, item.down, processEpoch)
 			if errors.Is(err, state.ErrCounterRollback) {
-				continue // the row is already ahead of the journal
+				folded, err = row, nil // the row is already ahead of the journal
 			}
 			if err != nil {
 				return fmt.Errorf("%s: %w", item.key, err)
 			}
+			// The journal is closed: this is the process's final total. A
+			// collection that read the journal before now may still deliver
+			// its smaller sample, and must find it marked as stale.
+			folded.Finished = true
 			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
 				UPDATE %s SET up_bytes = ?, down_bytes = ?, counter_epoch = ? WHERE %s = ?`, table, keyColumn),
 				folded.Up, folded.Down, encodeUint64(folded.CounterEpoch), item.key); err != nil {

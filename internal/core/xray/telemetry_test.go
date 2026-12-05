@@ -45,7 +45,7 @@ func TestTelemetryReportsCompleteAppliedEnumerationsAndDurableEpoch(t *testing.T
 	}
 	status := agentcore.Status{
 		State: agentcore.ProcessRunning, Engine: "xray", Version: "26.6.27", BinaryPath: "/xray",
-		ConfigDigest: digest, LastChangedAt: time.Unix(10, 0),
+		ConfigDigest: digest, StartedAt: time.Unix(10, 0),
 	}
 	runs := 0
 	telemetry, err := NewTelemetry(TelemetryOptions{
@@ -94,7 +94,13 @@ func TestTelemetryReportsCompleteAppliedEnumerationsAndDurableEpoch(t *testing.T
 	if err != nil || got.Clients[0].CounterEpoch != epoch {
 		t.Fatalf("same process epoch = (%d, %v), want %d, nil", got.Clients[0].CounterEpoch, err, epoch)
 	}
-	status.LastChangedAt = status.LastChangedAt.Add(time.Second)
+	// The status of a process can change while it runs; that is not a restart.
+	status.LastChangedAt = time.Unix(99, 0)
+	got, err = telemetry.Collect(ctx)
+	if err != nil || got.Clients[0].CounterEpoch != epoch {
+		t.Fatalf("epoch after a status change of the same process = (%d, %v), want %d, nil", got.Clients[0].CounterEpoch, err, epoch)
+	}
+	status.StartedAt = status.StartedAt.Add(time.Second)
 	got, err = telemetry.Collect(ctx)
 	if err != nil || got.Clients[0].CounterEpoch != epoch+1 {
 		t.Fatalf("new process epoch = (%d, %v), want %d, nil", got.Clients[0].CounterEpoch, err, epoch+1)
@@ -120,7 +126,7 @@ func TestTelemetryRejectsUnconfirmedProcessBeforeQuery(t *testing.T) {
 	telemetry, err := NewTelemetry(TelemetryOptions{
 		Store: store,
 		Status: func() agentcore.Status {
-			return agentcore.Status{State: agentcore.ProcessRunning, Engine: "xray", Version: "26.9.9", BinaryPath: "/xray", ConfigDigest: strings.Repeat("b", 64), LastChangedAt: time.Unix(1, 0)}
+			return agentcore.Status{State: agentcore.ProcessRunning, Engine: "xray", Version: "26.9.9", BinaryPath: "/xray", ConfigDigest: strings.Repeat("b", 64), StartedAt: time.Unix(1, 0)}
 		},
 		RunCommand: func(context.Context, string, ...string) ([]byte, error) {
 			return nil, errors.New("must not run")
@@ -156,7 +162,7 @@ func TestTelemetryRejectsASampleTakenAcrossACoreRestart(t *testing.T) {
 	}
 	status := agentcore.Status{
 		State: agentcore.ProcessRunning, Engine: "xray", Version: "26.6.27", BinaryPath: "/xray",
-		ConfigDigest: digest, LastChangedAt: time.Unix(10, 0),
+		ConfigDigest: digest, StartedAt: time.Unix(10, 0),
 	}
 	telemetry, err := NewTelemetry(TelemetryOptions{
 		Store: store, Status: func() agentcore.Status { return status },
@@ -164,7 +170,7 @@ func TestTelemetryRejectsASampleTakenAcrossACoreRestart(t *testing.T) {
 			if len(args) > 1 && args[1] == "statsquery" {
 				// The same configuration, started again while the query ran.
 				status.RestartCount++
-				status.LastChangedAt = time.Unix(11, 0)
+				status.StartedAt = time.Unix(11, 0)
 				return []byte(`{"stat":[]}`), nil
 			}
 			return []byte(`{"ips":{}}`), nil

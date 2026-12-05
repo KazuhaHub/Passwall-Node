@@ -740,6 +740,7 @@ func (s *Supervisor) noteStart() {
 	}
 	s.launches++
 	s.status.LastChangedAt = s.options.Now().UTC()
+	s.status.StartedAt = s.status.LastChangedAt
 	s.mu.Unlock()
 }
 

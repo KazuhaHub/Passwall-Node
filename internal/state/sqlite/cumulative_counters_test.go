@@ -337,6 +337,67 @@ func TestCoreTrafficTailOfTheLastObservedProcessFoldsIntoTheCounters(t *testing.
 	assertCounters(t, store, client, listener, 19, 34, firstEpoch)
 }
 
+// A collection reads the journal and persists the sample in two steps. The
+// next process can appear in between and fold the old one's tail first. The
+// sample that arrives afterwards is of a finished process and smaller than what
+// the row already holds: it is stale, not a rollback, and must neither fail the
+// whole observation nor change anything.
+func TestASampleOfAProcessWhoseTailWasFoldedIsSkipped(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t, filepath.Join(t.TempDir(), "agent.db"))
+	client := protocol.NewClientKey(1)
+	listener := protocol.NewListenerKey(2)
+	ensureCounterRows(t, store, client, listener)
+	event := func(connection string, absolute bool, up, down int64) state.CoreTrafficEvent {
+		return state.CoreTrafficEvent{
+			ConnectionID: connection, ClientKey: client, ListenerKey: listener, SourceIP: "192.0.2.1",
+			Absolute: absolute, UpBytes: up, DownBytes: down,
+		}
+	}
+	if err := store.ApplyCoreTrafficEvents(ctx, "process-a", true, []state.CoreTrafficEvent{event("c1", true, 10, 20)}); err != nil {
+		t.Fatal(err)
+	}
+	observe(t, store, "process-a", client, listener)
+	if err := store.ApplyCoreTrafficEvents(ctx, "process-a", false, []state.CoreTrafficEvent{event("c1", false, 2, 5)}); err != nil {
+		t.Fatal(err)
+	}
+	// A collection of process-a has read 12/25 and claimed its epoch...
+	epochA, err := store.ClaimCoreCounterEpoch(ctx, "process-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyCoreTrafficEvents(ctx, "process-a", false, []state.CoreTrafficEvent{event("c1", false, 3, 5)}); err != nil {
+		t.Fatal(err)
+	}
+	// ...when process-b appears and folds process-a's tail, 15/30.
+	if err := store.ApplyCoreTrafficEvents(ctx, "process-b", true, []state.CoreTrafficEvent{event("c2", true, 4, 4)}); err != nil {
+		t.Fatal(err)
+	}
+	assertCounters(t, store, client, listener, 15, 30, epochA)
+
+	result, err := store.ApplyCounterBatch(ctx, state.CounterBatch{
+		Clients:   []state.CounterUpdate{{Key: client, Present: true, UpBytes: 12, DownBytes: 25, CounterEpoch: epochA}},
+		Listeners: []state.ListenerCounterUpdate{{Key: listener, Present: true, UpBytes: 12, DownBytes: 25, CounterEpoch: epochA}},
+	}, 10)
+	if err != nil || result.GateChanged {
+		t.Fatalf("stale sample of a folded process: result = %+v, err = %v, want it skipped", result, err)
+	}
+	assertCounters(t, store, client, listener, 15, 30, epochA)
+
+	observe(t, store, "process-b", client, listener)
+	assertCounters(t, store, client, listener, 19, 34, epochA)
+	// A process that is still running is not excused: a lower sample is a rollback.
+	epochB, err := store.ClaimCoreCounterEpoch(ctx, "process-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyCounterBatch(ctx, state.CounterBatch{
+		Clients: []state.CounterUpdate{{Key: client, Present: true, UpBytes: 3, DownBytes: 4, CounterEpoch: epochB}},
+	}, 11); !errors.Is(err, state.ErrCounterRollback) {
+		t.Fatalf("lower sample of a running process: error = %v, want ErrCounterRollback", err)
+	}
+}
+
 // Switching engines: the journal's old process is no longer the last one the
 // counters saw, so how much of it was already counted is unknown. Its tail is
 // given up rather than risk counting the process twice.
