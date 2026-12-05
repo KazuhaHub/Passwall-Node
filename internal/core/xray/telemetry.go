@@ -75,7 +75,7 @@ func (t *Telemetry) Collect(ctx context.Context) (agentcore.Counters, error) {
 	if status.Engine != "xray" {
 		return agentcore.Counters{}, fmt.Errorf("running core engine is %q, not xray", status.Engine)
 	}
-	if status.Version == "" || status.BinaryPath == "" || status.ConfigDigest == "" || status.LastChangedAt.IsZero() {
+	if status.Version == "" || status.BinaryPath == "" || status.ConfigDigest == "" || status.StartedAt.IsZero() {
 		return agentcore.Counters{}, errors.New("running Xray status is incomplete")
 	}
 	deployment, err := t.store.CoreDeployment(ctx)
@@ -120,8 +120,13 @@ func (t *Telemetry) Collect(ctx context.Context) (agentcore.Counters, error) {
 	if err != nil {
 		return agentcore.Counters{}, err
 	}
-	identity := fmt.Sprintf("%s|%s|%s|%d|%d", status.Version, status.BinaryPath, status.ConfigDigest,
-		status.RestartCount, status.LastChangedAt.UnixNano())
+	identity := processIdentity(status)
+	// The answers came from whichever core holds the API port now. A core that
+	// was replaced while the queries ran answered with its successor's
+	// counters, which must not be filed under the process they were asked of.
+	if now := t.status(); now.State != agentcore.ProcessRunning || processIdentity(now) != identity {
+		return agentcore.Counters{}, errors.New("xray restarted while its counters were being read")
+	}
 	epoch, err := t.store.ClaimCoreCounterEpoch(ctx, identity)
 	if err != nil {
 		return agentcore.Counters{}, err
@@ -138,6 +143,15 @@ func (t *Telemetry) Collect(ctx context.Context) (agentcore.Counters, error) {
 	}
 	counters.Links = assembleLinkCounters(linksIn, linksOut, presentLinks, stats, epoch)
 	return counters, nil
+}
+
+// processIdentity names one core process. It is built from what a launch
+// fixes, not from the status's last change: the status of a running process
+// changes (a stop that failed marks it degraded), and a new identity for the
+// same process would add its whole counter to the totals again.
+func processIdentity(status agentcore.Status) string {
+	return fmt.Sprintf("%s|%s|%s|%d|%d", status.Version, status.BinaryPath, status.ConfigDigest,
+		status.RestartCount, status.StartedAt.UnixNano())
 }
 
 func (t *Telemetry) command(ctx context.Context, binary string, args ...string) ([]byte, error) {

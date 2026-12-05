@@ -305,6 +305,12 @@ func run(arguments []string, stdout, stderr io.Writer) error {
 		Telemetry: telemetry, Store: store, Issues: issues, Status: supervisor.Status, Now: now,
 		Forwards: forwardCounters,
 	}
+	// A core's counters stop with it. What it counted since the last report is
+	// read once more before a deployment replaces it.
+	coreRuntime.SetBeforeStop(func(ctx context.Context) (bool, error) {
+		observation, err := observer.Observe(ctx)
+		return observation.GateChanged, err
+	})
 	// Capabilities fixed for the process lifetime. The task capabilities are
 	// NOT among them: they come from taskWorker.Capabilities, which the report
 	// builder calls for every report, because one of them — remote upgrade —

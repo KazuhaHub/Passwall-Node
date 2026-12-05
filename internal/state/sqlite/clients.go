@@ -90,6 +90,9 @@ func (s *Store) DeleteClient(ctx context.Context, key protocol.ClientKey) error 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM client_runtime WHERE client_key = ?`, key); err != nil {
 		return fmt.Errorf("delete client %s runtime: %w", key, err)
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM counter_ledger WHERE kind = ? AND object_key = ?`, ledgerClient, key); err != nil {
+		return fmt.Errorf("delete client %s counter ledger: %w", key, err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit deleting client %s: %w", key, err)
 	}
@@ -99,8 +102,10 @@ func (s *Store) DeleteClient(ctx context.Context, key protocol.ClientKey) error 
 const clientSelect = `
 	SELECT client_key, subject_key, present, up_bytes, down_bytes, counter_epoch,
 	       gate, baseline_bytes, headroom_bytes, period_ends_at_ms,
-	       next_period_headroom_bytes, updated_at_ms, live_ips_json, quota_fingerprint
-	FROM client_runtime`
+	       next_period_headroom_bytes, updated_at_ms, live_ips_json, quota_fingerprint,
+	       raw_up_bytes, raw_down_bytes, process_epoch, finished
+	FROM client_runtime
+	LEFT JOIN counter_ledger ON kind = 'client' AND object_key = client_key`
 
 type clientScanner interface {
 	Scan(...any) error
@@ -109,13 +114,14 @@ type clientScanner interface {
 func scanClient(scanner clientScanner) (state.ClientRuntime, error) {
 	var client state.ClientRuntime
 	var present int
-	var epochBytes []byte
+	var epochBytes, processEpochBytes []byte
+	var rawUp, rawDown, finished sql.NullInt64
 	var baseline, headroom, next sql.NullInt64
 	var liveIPsJSON string
 	if err := scanner.Scan(
 		&client.Key, &client.Subject, &present, &client.UpBytes, &client.DownBytes, &epochBytes,
 		&client.Gate, &baseline, &headroom, &client.PeriodEndsAtMS, &next, &client.UpdatedAtMS, &liveIPsJSON,
-		&client.QuotaFingerprint,
+		&client.QuotaFingerprint, &rawUp, &rawDown, &processEpochBytes, &finished,
 	); err != nil {
 		return state.ClientRuntime{}, err
 	}
@@ -125,6 +131,12 @@ func scanClient(scanner clientScanner) (state.ClientRuntime, error) {
 		return state.ClientRuntime{}, fmt.Errorf("decode client %s counter epoch: %w", client.Key, err)
 	}
 	client.CounterEpoch = epoch
+	row, err := ledgerRow(client.UpBytes, client.DownBytes, epoch, rawUp, rawDown, processEpochBytes, finished)
+	if err != nil {
+		return state.ClientRuntime{}, fmt.Errorf("decode client %s counter ledger: %w", client.Key, err)
+	}
+	client.RawUpBytes, client.RawDownBytes, client.ProcessEpoch = row.RawUp, row.RawDown, row.ProcessEpoch
+	client.ProcessFinished = row.Finished
 	client.BaselineBytes = nullableInt64(baseline)
 	client.HeadroomBytes = nullableInt64(headroom)
 	client.NextPeriodHeadroomBytes = nullableInt64(next)
@@ -168,12 +180,19 @@ func applyClientCounter(ctx context.Context, tx *sql.Tx, update state.CounterUpd
 	if err != nil {
 		return false, fmt.Errorf("read client %s for counter update: %w", update.Key, err)
 	}
-	if update.CounterEpoch < current.CounterEpoch ||
-		(update.CounterEpoch == current.CounterEpoch && (update.UpBytes < current.UpBytes || update.DownBytes < current.DownBytes)) {
-		return false, fmt.Errorf("client %s: %w", update.Key, state.ErrCounterRollback)
+	row := counterRow{Up: current.UpBytes, Down: current.DownBytes, RawUp: current.RawUpBytes, RawDown: current.RawDownBytes,
+		CounterEpoch: current.CounterEpoch, ProcessEpoch: current.ProcessEpoch, Finished: current.ProcessFinished}
+	if row.staleSample(update.CounterEpoch) {
+		// Read before this process's journal was closed and added in full.
+		// The row is already ahead of it; nothing of it is news.
+		return false, nil
+	}
+	folded, err := foldSample(row, update.UpBytes, update.DownBytes, update.CounterEpoch)
+	if err != nil {
+		return false, fmt.Errorf("client %s: %w", update.Key, err)
 	}
 
-	gate, err := deriveGate(update.UpBytes, update.DownBytes, current.BaselineBytes, current.HeadroomBytes)
+	gate, err := deriveGate(folded.Up, folded.Down, current.BaselineBytes, current.HeadroomBytes)
 	if err != nil {
 		return false, fmt.Errorf("derive client %s quota gate: %w", update.Key, err)
 	}
@@ -193,9 +212,12 @@ func applyClientCounter(ctx context.Context, tx *sql.Tx, update state.CounterUpd
 		UPDATE client_runtime
 		SET present = ?, up_bytes = ?, down_bytes = ?, counter_epoch = ?, gate = ?, updated_at_ms = ?, live_ips_json = ?
 		WHERE client_key = ?`,
-		present, update.UpBytes, update.DownBytes, encodeUint64(update.CounterEpoch), gate, atMS, string(liveIPsJSON), update.Key,
+		present, folded.Up, folded.Down, encodeUint64(folded.CounterEpoch), gate, atMS, string(liveIPsJSON), update.Key,
 	); err != nil {
 		return false, fmt.Errorf("update client %s counters: %w", update.Key, err)
+	}
+	if err := saveCounterLedger(ctx, tx, ledgerClient, string(update.Key), folded); err != nil {
+		return false, fmt.Errorf("update client %s counter ledger: %w", update.Key, err)
 	}
 	return gate != current.Gate, nil
 }

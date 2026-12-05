@@ -10,7 +10,7 @@ import (
 	"github.com/KazuhaHub/passwall-protocol/protocol"
 )
 
-func TestCoreTrafficJournalIsIdempotentAndCarriesTotalsAcrossProcesses(t *testing.T) {
+func TestCoreTrafficJournalIsIdempotentAndStartsEachProcessFromZero(t *testing.T) {
 	store := openTestStore(t, filepath.Join(t.TempDir(), "state.db"))
 	client := protocol.NewClientKey(1)
 	listener := protocol.NewListenerKey(2)
@@ -63,9 +63,11 @@ func TestCoreTrafficJournalIsIdempotentAndCarriesTotalsAcrossProcesses(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = state.CoreTrafficValue{UpBytes: 17, DownBytes: 30, LiveIPs: []string{"2001:db8::1"}}
-	if !reflect.DeepEqual(snapshot.Clients[client], want) || snapshot.Listeners[listener].UpBytes != 17 {
-		t.Fatalf("carried snapshot = %#v", snapshot)
+	// The journal is per process, like a core's own counters. Totals across
+	// processes live in the client and listener rows.
+	want = state.CoreTrafficValue{UpBytes: 2, DownBytes: 3, LiveIPs: []string{"2001:db8::1"}}
+	if !reflect.DeepEqual(snapshot.Clients[client], want) || snapshot.Listeners[listener].UpBytes != 2 {
+		t.Fatalf("new process snapshot = %#v", snapshot)
 	}
 }
 
@@ -227,8 +229,11 @@ func TestCoreTrafficJournalDoesNotCarryTransitTotalsToANewProcess(t *testing.T) 
 	if _, carried := snapshot.Links[protocol.NewLinkKey(9)]; carried {
 		t.Fatalf("egress link total was carried: %+v", snapshot.Links)
 	}
-	if snapshot.Listeners[listener].UpBytes != 5 || snapshot.Clients[client].UpBytes != 5 {
-		t.Fatalf("user totals were not carried: %+v", snapshot)
+	if _, carried := snapshot.Listeners[listener]; carried {
+		t.Fatalf("listener total was carried: %+v", snapshot)
+	}
+	if _, carried := snapshot.Clients[client]; carried {
+		t.Fatalf("client total was carried: %+v", snapshot)
 	}
 }
 

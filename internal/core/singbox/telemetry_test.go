@@ -47,7 +47,7 @@ func TestTelemetryCollectsDurableMappedConnectionTotals(t *testing.T) {
 	}
 	status := agentcore.Status{
 		State: agentcore.ProcessRunning, Engine: "sing-box", Version: "1.14.0", BinaryPath: "/sing-box",
-		ConfigDigest: artifact.Digest, LastChangedAt: time.Unix(2, 0),
+		ConfigDigest: artifact.Digest, StartedAt: time.Unix(2, 0),
 	}
 	if err := store.ApplyCoreTrafficEvents(t.Context(), processIdentity(status), true, []state.CoreTrafficEvent{{
 		ConnectionID: "connection-1", ClientKey: snapshot.Clients[0].Key,
@@ -252,7 +252,7 @@ func newTransitHarness(t *testing.T, withTransit bool) *transitHarness {
 	}
 	h := &transitHarness{conn: &scriptedConn{}, status: agentcore.Status{
 		State: agentcore.ProcessRunning, Engine: "sing-box", Version: "1.14.0", BinaryPath: "/sing-box",
-		ConfigDigest: digest, LastChangedAt: time.Unix(2, 0),
+		ConfigDigest: digest, StartedAt: time.Unix(2, 0),
 	}}
 	h.telemetry, err = NewTelemetry(TelemetryOptions{
 		Store: store, Status: func() agentcore.Status { return h.status },
@@ -318,8 +318,9 @@ func TestTelemetryMetersTransitAcrossReconnectAndRestart(t *testing.T) {
 		t.Fatalf("user counters = %+v %+v", got.Clients, got.Listeners)
 	}
 
-	// A new core process: a new counter epoch, transit totals start over and
-	// user totals carry on.
+	// A new core process: a new counter epoch, and every total it samples
+	// starts over. Transit totals are reported like that; a user's sample is
+	// added to the durable counter by the state store.
 	h.status.RestartCount++
 	h.run(t, &connectionEvents{Reset_: true, Events: []*connectionEvent{
 		newConnection("f9", connection{Inbound: "transit-fwd_1", Source: "198.51.100.7:4001", UplinkTotal: 2, DownlinkTotal: 3}),
@@ -340,8 +341,8 @@ func TestTelemetryMetersTransitAcrossReconnectAndRestart(t *testing.T) {
 	if !reflect.DeepEqual(restarted.Forwards, wantForwards) || !reflect.DeepEqual(restarted.Links, wantLinks) {
 		t.Fatalf("restarted counters = %+v", restarted)
 	}
-	if restarted.Clients[0].UpBytes != 8 || restarted.Listeners[0].UpBytes != 8 {
-		t.Fatalf("user totals not carried: %+v %+v", restarted.Clients, restarted.Listeners)
+	if restarted.Clients[0].UpBytes != 0 || restarted.Listeners[0].UpBytes != 0 {
+		t.Fatalf("user sample of a new process does not start from zero: %+v %+v", restarted.Clients, restarted.Listeners)
 	}
 }
 
@@ -356,5 +357,24 @@ func TestTelemetryWithoutTransitReportsNoTransit(t *testing.T) {
 	}
 	if got.Forwards != nil || got.Links != nil || got.Clients[0].UpBytes != 1 {
 		t.Fatalf("counters = %+v", got)
+	}
+}
+
+// The journal is kept per core process. A status change of a running process
+// must not start a new journal, and with it a new counter epoch.
+func TestProcessIdentityIgnoresStatusChangesOfTheSameProcess(t *testing.T) {
+	status := agentcore.Status{
+		State: agentcore.ProcessRunning, Engine: "sing-box", Version: "1.13.0", BinaryPath: "/sing-box",
+		ConfigDigest: "digest", StartedAt: time.Unix(2, 0), LastChangedAt: time.Unix(2, 0),
+	}
+	identity := processIdentity(status)
+	status.LastChangedAt = time.Unix(50, 0)
+	status.State, status.LastError = agentcore.ProcessDegraded, "signal core process: operation not permitted"
+	if got := processIdentity(status); got != identity {
+		t.Fatalf("identity after a status change = %q, was %q", got, identity)
+	}
+	status.StartedAt = time.Unix(3, 0)
+	if processIdentity(status) == identity {
+		t.Fatal("a process started later has the same identity")
 	}
 }

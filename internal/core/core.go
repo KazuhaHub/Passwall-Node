@@ -86,6 +86,11 @@ type Status struct {
 	LastUnexpectedExit   string
 	LastError            string
 	LastChangedAt        time.Time
+	// StartedAt is when the current core process was launched. It moves only
+	// with a launch, never with a status change, which is what lets it tell
+	// one process from the next: counters are kept per process, and a status
+	// change mistaken for a restart would count a process twice.
+	StartedAt time.Time
 }
 
 // Deployment binds one compiled artifact to the exact immutable core binary

@@ -367,7 +367,7 @@ func (r *rig) meter() func() (agentcore.Counters, error) {
 	}
 	status := agentcore.Status{
 		State: agentcore.ProcessRunning, Engine: "xray", Version: r.release.version, BinaryPath: r.release.binary,
-		ConfigDigest: r.artifact.Digest, LastChangedAt: time.Unix(2, 0),
+		ConfigDigest: r.artifact.Digest, StartedAt: time.Unix(2, 0),
 	}
 	telemetry, err := xray.NewTelemetry(xray.TelemetryOptions{
 		Store: store, Status: func() agentcore.Status { return status },

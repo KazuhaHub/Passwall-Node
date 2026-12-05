@@ -82,7 +82,11 @@ type Runtime struct {
 	audit           AuditRoster
 	issues          agent.IssueSink
 	convergeMu      sync.Mutex
-	scheduleWake    chan struct{}
+	// beforeStop reads the running core's counters one last time before a
+	// deployment replaces it. converge reads it under convergeMu.
+	beforeStop        func(context.Context) (bool, error)
+	beforeStopTimeout time.Duration
+	scheduleWake      chan struct{}
 	// idle describes the last successful convergence. converge reads and writes
 	// it under convergeMu.
 	idle idleRecord
@@ -179,8 +183,46 @@ func New(options Options) (*Runtime, error) {
 	return &Runtime{
 		store: options.Store, installer: options.Installer, supervisor: options.Supervisor,
 		compilerFactory: options.CompilerFactory, now: options.Now, warnf: options.Warnf, audit: options.Audit, issues: options.Issues, scheduleWake: make(chan struct{}, 1),
-		policyStatus: protocol.PolicyStatus{State: protocol.PolicyStateApplied},
+		policyStatus:      protocol.PolicyStatus{State: protocol.PolicyStateApplied},
+		beforeStopTimeout: defaultBeforeStopTimeout,
 	}, nil
+}
+
+// defaultBeforeStopTimeout bounds the last sample of a core that is about to
+// be replaced. The deployment is what the round is for; the sample only saves
+// what the old core counted since the last report.
+const defaultBeforeStopTimeout = 3 * time.Second
+
+// SetBeforeStop registers the last sample of a running core, taken when a
+// deployment is about to replace it. A core's counters live in its process:
+// whatever it counted since the last observation is gone once it stops. The
+// function reports whether the sample changed a quota gate.
+//
+// It is set after construction because what takes the sample is built from
+// the runtime's own collaborators.
+func (r *Runtime) SetBeforeStop(sample func(context.Context) (gateChanged bool, err error)) {
+	r.convergeMu.Lock()
+	r.beforeStop = sample
+	r.convergeMu.Unlock()
+}
+
+// sampleBeforeStop takes that sample and reports whether it changed a quota
+// gate. It cannot fail the round and cannot hold it for longer than the
+// timeout: a sample that does not come is lost, and the deployment goes on.
+func (r *Runtime) sampleBeforeStop(ctx context.Context, status agentcore.Status) bool {
+	if r.beforeStop == nil || status.State != agentcore.ProcessRunning {
+		return false
+	}
+	sampleCtx, cancel := context.WithTimeout(ctx, r.beforeStopTimeout)
+	defer cancel()
+	gateChanged, err := r.beforeStop(sampleCtx)
+	if err != nil {
+		if r.warnf != nil {
+			r.warnf("last counter sample before replacing the core: %v", err)
+		}
+		return false
+	}
+	return gateChanged
 }
 
 // PolicyStatus is what the node did with the destination policy: the digest of
@@ -597,91 +639,111 @@ func (r *Runtime) converge(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("construct %s compiler: %w", selection.Engine, err)
 	}
-	snapshot := agentcore.Snapshot{
-		Listeners:         append([]protocol.Listener(nil), config.Listeners...),
-		Now:               r.now(),
-		DestinationPolicy: config.Policy,
-		Transit:           config.Transit,
-	}
-	if roster != nil {
-		snapshot.Clients = append([]protocol.Client(nil), roster.Clients...)
-		localClients, err := r.store.Clients(ctx)
+	var (
+		snapshot     agentcore.Snapshot
+		policyDigest string
+		artifact     agentcore.Artifact
+		record       idleRecord
+		installed    install.Installation
+	)
+	// The plan is made twice at most. Once a deployment is known to be needed
+	// and its core is installed, the core it replaces is sampled one last time; if that sample closes a
+	// quota gate, the plan is made again so that the closure is part of this
+	// deployment and not the reason for another restart right after it.
+	for sampled := false; ; {
+		snapshot = agentcore.Snapshot{
+			Listeners:         append([]protocol.Listener(nil), config.Listeners...),
+			Now:               r.now(),
+			DestinationPolicy: config.Policy,
+			Transit:           config.Transit,
+		}
+		if roster != nil {
+			snapshot.Clients = append([]protocol.Client(nil), roster.Clients...)
+			localClients, err := r.store.Clients(ctx)
+			if err != nil {
+				return fmt.Errorf("load local client gates: %w", err)
+			}
+			localByKey := make(map[protocol.ClientKey]state.ClientRuntime, len(localClients))
+			for _, local := range localClients {
+				localByKey[local.Key] = local
+			}
+			for index := range snapshot.Clients {
+				local, exists := localByKey[snapshot.Clients[index].Key]
+				if !exists {
+					continue
+				}
+				// A closed gate is an explicit local deny. A grant whose baseline
+				// is above the counter reads as unconfigured: the counter is not
+				// the one PSP measured (the row was created anew). Fail closed
+				// until PSP re-anchors that grant. A truly unlimited client has
+				// no headroom and remains enabled.
+				if local.Gate == protocol.GateClosed ||
+					(local.Gate == protocol.GateUnconfigured && local.HeadroomBytes != nil) {
+					snapshot.Clients[index].Enabled = false
+				}
+			}
+		}
+		policyDigest = protocol.PolicyDigest(config.Policy)
+		fingerprint := convergeFingerprint(configETag, rosterETag, selection, snapshot)
+		status := r.supervisor.Status()
+		// A policy can be megabytes, and a round in which nothing changed must not
+		// compile it and rewrite it into the database every poll. The core is
+		// already running the artifact these inputs produced, so there is nothing
+		// to do.
+		if r.idle.valid && r.idle.fingerprint == fingerprint && status.State == agentcore.ProcessRunning &&
+			status.Engine == r.idle.engine && status.Version == r.idle.version && status.ConfigDigest == r.idle.digest {
+			r.setPolicyStatus(appliedPolicy(r.idle.policy))
+			r.setRejected(r.idle.rejected)
+			return nil
+		}
+		artifact, err = compiler.Compile(ctx, snapshot)
 		if err != nil {
-			return fmt.Errorf("load local client gates: %w", err)
-		}
-		localByKey := make(map[protocol.ClientKey]state.ClientRuntime, len(localClients))
-		for _, local := range localClients {
-			localByKey[local.Key] = local
-		}
-		for index := range snapshot.Clients {
-			local, exists := localByKey[snapshot.Clients[index].Key]
-			if !exists {
-				continue
+			var policyErr *agentcore.PolicyError
+			if errors.As(err, &policyErr) {
+				listeners := append([]protocol.ListenerKey(nil), policyErr.Listeners...)
+				sort.Slice(listeners, func(i, j int) bool { return listeners[i] < listeners[j] })
+				// A status that names more listeners than the wire allows would fail
+				// validation and be dropped, hiding the rejection altogether.
+				if len(listeners) > protocol.MaxPolicyStatusListeners {
+					listeners = listeners[:protocol.MaxPolicyStatusListeners]
+				}
+				r.setPolicyStatus(protocol.PolicyStatus{
+					Digest: policyDigest, State: protocol.PolicyStateRejected, IssueCode: policyErr.Code, Listeners: listeners,
+				})
 			}
-			// A closed gate is an explicit local deny. After a raw counter
-			// reset the store keeps the last grant but marks it unconfigured;
-			// fail closed until PSP re-anchors that retained grant. A truly
-			// unlimited client has no headroom and remains enabled.
-			if local.Gate == protocol.GateClosed ||
-				(local.Gate == protocol.GateUnconfigured && local.HeadroomBytes != nil) {
-				snapshot.Clients[index].Enabled = false
-			}
+			return err
 		}
-	}
-	policyDigest := protocol.PolicyDigest(config.Policy)
-	fingerprint := convergeFingerprint(configETag, rosterETag, selection, snapshot)
-	status := r.supervisor.Status()
-	// A policy can be megabytes, and a round in which nothing changed must not
-	// compile it and rewrite it into the database every poll. The core is
-	// already running the artifact these inputs produced, so there is nothing
-	// to do.
-	if r.idle.valid && r.idle.fingerprint == fingerprint && status.State == agentcore.ProcessRunning &&
-		status.Engine == r.idle.engine && status.Version == r.idle.version && status.ConfigDigest == r.idle.digest {
-		r.setPolicyStatus(appliedPolicy(r.idle.policy))
-		r.setRejected(r.idle.rejected)
-		return nil
-	}
-	artifact, err := compiler.Compile(ctx, snapshot)
-	if err != nil {
-		var policyErr *agentcore.PolicyError
-		if errors.As(err, &policyErr) {
-			listeners := append([]protocol.ListenerKey(nil), policyErr.Listeners...)
-			sort.Slice(listeners, func(i, j int) bool { return listeners[i] < listeners[j] })
-			// A status that names more listeners than the wire allows would fail
-			// validation and be dropped, hiding the rejection altogether.
-			if len(listeners) > protocol.MaxPolicyStatusListeners {
-				listeners = listeners[:protocol.MaxPolicyStatusListeners]
-			}
-			r.setPolicyStatus(protocol.PolicyStatus{
-				Digest: policyDigest, State: protocol.PolicyStateRejected, IssueCode: policyErr.Code, Listeners: listeners,
-			})
+		if err := validateArtifact(artifact); err != nil {
+			return fmt.Errorf("compiler returned invalid artifact: %w", err)
 		}
-		return err
-	}
-	if err := validateArtifact(artifact); err != nil {
-		return fmt.Errorf("compiler returned invalid artifact: %w", err)
-	}
-	r.recordArtifactIssues(ctx, artifact)
-	// Read again: a core that died while the policy was compiling is not
-	// running what it was running when this round began.
-	status = r.supervisor.Status()
-	record := idleRecord{
-		valid: true, fingerprint: fingerprint, engine: selection.Engine, version: selection.Version,
-		digest: artifact.Digest, policy: policyDigest, rejected: artifact.Rejected,
-	}
-	if status.State == agentcore.ProcessRunning && status.Engine == selection.Engine &&
-		status.Version == selection.Version && status.ConfigDigest == artifact.Digest {
-		return r.saveDeployment(ctx, selection, artifact, config, roster, record)
-	}
-	installed, err := r.installer.Install(ctx, install.Request{
-		Engine: selection.Engine, Version: selection.Version,
-		AcceptRestricted: selection.AllowRestrictedReality, CurrentConfiguration: artifact.Config,
-	})
-	if err != nil {
-		return fmt.Errorf("install %s %s: %w", selection.Engine, selection.Version, err)
-	}
-	if installed.Engine != selection.Engine || installed.Version != selection.Version || installed.BinaryPath == "" {
-		return errors.New("core installer returned a mismatched installation")
+		r.recordArtifactIssues(ctx, artifact)
+		// Read again: a core that died while the policy was compiling is not
+		// running what it was running when this round began.
+		status = r.supervisor.Status()
+		record = idleRecord{
+			valid: true, fingerprint: fingerprint, engine: selection.Engine, version: selection.Version,
+			digest: artifact.Digest, policy: policyDigest, rejected: artifact.Rejected,
+		}
+		if status.State == agentcore.ProcessRunning && status.Engine == selection.Engine &&
+			status.Version == selection.Version && status.ConfigDigest == artifact.Digest {
+			return r.saveDeployment(ctx, selection, artifact, config, roster, record)
+		}
+		// Installed before the sample: fetching a core can take a while, and
+		// everything the old core carries meanwhile would be past the sample.
+		installed, err = r.installer.Install(ctx, install.Request{
+			Engine: selection.Engine, Version: selection.Version,
+			AcceptRestricted: selection.AllowRestrictedReality, CurrentConfiguration: artifact.Config,
+		})
+		if err != nil {
+			return fmt.Errorf("install %s %s: %w", selection.Engine, selection.Version, err)
+		}
+		if installed.Engine != selection.Engine || installed.Version != selection.Version || installed.BinaryPath == "" {
+			return errors.New("core installer returned a mismatched installation")
+		}
+		if sampled || !r.sampleBeforeStop(ctx, status) {
+			break
+		}
+		sampled = true
 	}
 	deployment := agentcore.Deployment{
 		Artifact: artifact, Engine: installed.Engine,

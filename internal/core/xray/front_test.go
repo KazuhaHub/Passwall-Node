@@ -288,7 +288,7 @@ func TestTelemetryKnowsAFrontedForwardByItsOutboundAndNeverCountsAFront(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	status := agentcore.Status{State: agentcore.ProcessRunning, Engine: "xray", Version: "26.6.27", BinaryPath: "/xray", ConfigDigest: digest, LastChangedAt: time.Unix(10, 0)}
+	status := agentcore.Status{State: agentcore.ProcessRunning, Engine: "xray", Version: "26.6.27", BinaryPath: "/xray", ConfigDigest: digest, StartedAt: time.Unix(10, 0)}
 	telemetry, err := NewTelemetry(TelemetryOptions{
 		Store: store, Status: func() agentcore.Status { return status },
 		RunCommand: func(_ context.Context, _ string, args ...string) ([]byte, error) {

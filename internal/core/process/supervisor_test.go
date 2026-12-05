@@ -541,3 +541,40 @@ func TestUnexpectedExitSurvivesRecoveryButDeploymentsDoNotCount(t *testing.T) {
 	}
 	t.Fatalf("failed to observe unexpected exit and recovery: %+v", supervisor.Status())
 }
+
+// Counters are kept per core process, and the process is told apart by when
+// it started. A status change that leaves the process running must not look
+// like a new one: a stop that failed marks the core degraded, and reading that
+// as a restart would add everything the process ever counted a second time.
+func TestSupervisorStartTimeIdentifiesTheProcessNotItsStatus(t *testing.T) {
+	supervisor, cancel, runDone := startTestSupervisor(t)
+	if err := supervisor.Apply(t.Context(), testArtifact("good-one")); err != nil {
+		t.Fatal(err)
+	}
+	started := supervisor.Status()
+	if started.StartedAt.IsZero() {
+		t.Fatal("a running core has no start time")
+	}
+	// What a failed stop leaves behind: the old digest again, degraded, and
+	// the same process still running.
+	time.Sleep(2 * time.Millisecond)
+	supervisor.setDigest(started.ConfigDigest)
+	supervisor.setDegraded("signal core process: operation not permitted")
+	degraded := supervisor.Status()
+	if !degraded.LastChangedAt.After(started.LastChangedAt) {
+		t.Fatal("the status change was not recorded")
+	}
+	if !degraded.StartedAt.Equal(started.StartedAt) || degraded.RestartCount != started.RestartCount {
+		t.Fatalf("a status change moved the process identity: started %v (restarts %d), now %v (restarts %d)",
+			started.StartedAt, started.RestartCount, degraded.StartedAt, degraded.RestartCount)
+	}
+
+	time.Sleep(2 * time.Millisecond)
+	if err := supervisor.Apply(t.Context(), testArtifact("good-two")); err != nil {
+		t.Fatal(err)
+	}
+	if replaced := supervisor.Status(); !replaced.StartedAt.After(started.StartedAt) {
+		t.Fatalf("a replaced core kept its start time: %v, was %v", replaced.StartedAt, started.StartedAt)
+	}
+	shutdownSupervisor(t, cancel, runDone)
+}

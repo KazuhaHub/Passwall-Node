@@ -332,7 +332,7 @@ func startMeter(t *testing.T, snapshot agentcore.Snapshot, artifact agentcore.Ar
 	}
 	status := agentcore.Status{
 		State: agentcore.ProcessRunning, Engine: "sing-box", Version: "1.14.0", BinaryPath: "/sing-box",
-		ConfigDigest: artifact.Digest, LastChangedAt: time.Unix(2, 0),
+		ConfigDigest: artifact.Digest, StartedAt: time.Unix(2, 0),
 	}
 	telemetry, err := NewTelemetry(TelemetryOptions{
 		Store: store, Status: func() agentcore.Status { return status },

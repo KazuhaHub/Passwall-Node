@@ -315,16 +315,17 @@ func TestClientCounterAndQuotaSafety(t *testing.T) {
 		t.Fatalf("gate at ceiling = %q, want closed", got.Gate)
 	}
 
-	// A counter reset is explicit. The persisted grant remains, but the gate
-	// becomes unconfigured until PSP carries the baseline forward.
+	// A new core process counts from zero. Its sample adds to the counter, so
+	// the grant and the closed gate both stand.
 	if err := store.UpdateCounters(ctx, state.CounterUpdate{
 		Key: identity.Key, Present: true, UpBytes: 1, DownBytes: 2, CounterEpoch: math.MaxUint64,
 	}, 7); err != nil {
-		t.Fatalf("reset counters with new epoch: %v", err)
+		t.Fatalf("sample of a new core process: %v", err)
 	}
 	got, _ = store.Client(ctx, identity.Key)
-	if got.Gate != protocol.GateUnconfigured || got.BaselineBytes == nil || *got.BaselineBytes != 100 {
-		t.Fatalf("client after counter reset = %+v, want unconfigured with grant retained", got)
+	if got.Gate != protocol.GateClosed || got.UpBytes != 81 || got.DownBytes != 72 ||
+		got.CounterEpoch != math.MaxUint64-1 || got.BaselineBytes == nil || *got.BaselineBytes != 100 {
+		t.Fatalf("client after a core restart = %+v, want closed at 81/72 with grant retained", got)
 	}
 }
 

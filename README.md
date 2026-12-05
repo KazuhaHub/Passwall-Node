@@ -1010,8 +1010,12 @@ not started. Interrupted tasks
 read durable receipts rather than blindly download/execute again. **Only equal
 state schemas and upgrade-contract versions support automatic upgrade/rollback.**
 Changes to either require manual maintenance. No database/VM snapshot framework
-is added. Persisted counters survive, but traffic not sampled before a core stop
-has the existing restart metering gap; do not promise lossless byte accounting.
+is added. Persisted counters survive. A core that a deployment replaces is
+sampled once more just before it is stopped; what it carries between that sample
+and the stop is lost. Any other stop (the core dying, the agent restarting or
+being upgraded) takes no such sample: on Xray what the core counted since the
+last observation is lost, on sing-box the connection journal keeps it. Do not
+promise lossless byte accounting.
 
 New installations of a supporting binary configure the helper automatically.
 Existing `v0.0.1-beta2` installations cannot execute an upgrade task: first

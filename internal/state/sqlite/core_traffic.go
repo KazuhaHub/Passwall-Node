@@ -224,27 +224,11 @@ func prepareCoreTrafficStream(ctx context.Context, tx *sql.Tx, identity string, 
 	if !reset {
 		return errors.New("new core process traffic stream requires an initial reset")
 	}
-	// Carry the prior process's durable totals forward before replacing its
-	// connection ledger. This closes the restart-between-observations loss gap.
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO core_client_traffic (process_identity, client_key, up_bytes, down_bytes)
-		SELECT ?, client_key, up_bytes, down_bytes FROM core_client_traffic WHERE process_identity = ?
-		ON CONFLICT(process_identity, client_key) DO UPDATE SET
-			up_bytes = excluded.up_bytes, down_bytes = excluded.down_bytes`, identity, current); err != nil {
-		return fmt.Errorf("carry forward core client traffic: %w", err)
-	}
-	// Of the aggregates keyed like listeners, only listeners' are carried (user
-	// totals were carried above). A transit object's counters belong
-	// to the process that counted them: the report gives them a new counter
-	// epoch, and the panel books a new epoch's value in full, so a carried
-	// total would be counted twice.
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO core_listener_traffic (process_identity, listener_key, up_bytes, down_bytes)
-		SELECT ?, listener_key, up_bytes, down_bytes FROM core_listener_traffic
-		WHERE process_identity = ? AND substr(listener_key, 1, 4) = 'lst_'
-		ON CONFLICT(process_identity, listener_key) DO UPDATE SET
-			up_bytes = excluded.up_bytes, down_bytes = excluded.down_bytes`, identity, current); err != nil {
-		return fmt.Errorf("carry forward core listener traffic: %w", err)
+	// The journal of the prior process may hold traffic that no observation
+	// has read yet. Add it to the durable counters before the journal is
+	// replaced; the new process then counts from zero, like any core.
+	if err := foldCoreTrafficTail(ctx, tx, current); err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM core_connection_traffic`); err != nil {
 		return fmt.Errorf("replace core connection ledger: %w", err)
@@ -257,6 +241,128 @@ func prepareCoreTrafficStream(ctx context.Context, tx *sql.Tx, identity string, 
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE core_traffic_stream SET process_identity = ?, ready = 0 WHERE id = 1`, identity); err != nil {
 		return fmt.Errorf("replace core traffic stream: %w", err)
+	}
+	return nil
+}
+
+// foldCoreTrafficTail adds what the journal of a finished process holds beyond
+// its last observation to the client and listener counters.
+//
+// It does so only when that process is the last one the counters sampled, and
+// only for a row that holds a sample of it. Then the journal total is simply a
+// later sample of the same process. If another process was sampled since (the
+// node ran a different engine in between), or this one never reached the row,
+// nothing says how much of the journal the row already counted: a journal
+// written by a binary that carried totals from process to process holds far
+// more than this process's own. The tail is given up then. Losing the last
+// moments of a process is the lesser error next to counting it twice.
+//
+// The quota gate is left as it was. The next observation derives it from the
+// new total and reports the change, which is what makes the core converge on
+// it; writing it here would hide that change.
+func foldCoreTrafficTail(ctx context.Context, tx *sql.Tx, identity string) error {
+	var sampledIdentity string
+	var encoded []byte
+	err := tx.QueryRowContext(ctx, `SELECT process_identity, counter_epoch FROM core_counter_epoch WHERE id = 1`).Scan(&sampledIdentity, &encoded)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && sampledIdentity != identity) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read core counter epoch for the journal tail: %w", err)
+	}
+	processEpoch, err := decodeUint64(encoded)
+	if err != nil {
+		return fmt.Errorf("decode core counter epoch for the journal tail: %w", err)
+	}
+	type total struct {
+		key      string
+		up, down int64
+	}
+	read := func(query string) ([]total, error) {
+		rows, err := tx.QueryContext(ctx, query, identity)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var totals []total
+		for rows.Next() {
+			var item total
+			if err := rows.Scan(&item.key, &item.up, &item.down); err != nil {
+				return nil, err
+			}
+			totals = append(totals, item)
+		}
+		return totals, rows.Err()
+	}
+	fold := func(kind, table, keyColumn string, totals []total) error {
+		for _, item := range totals {
+			var up, down int64
+			var counterEpoch, rowProcessEpoch []byte
+			var rawUp, rawDown, finished sql.NullInt64
+			err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+				SELECT up_bytes, down_bytes, counter_epoch, raw_up_bytes, raw_down_bytes, process_epoch, finished
+				FROM %s LEFT JOIN counter_ledger ON kind = ? AND object_key = %s
+				WHERE %s = ?`, table, keyColumn, keyColumn), kind, item.key).
+				Scan(&up, &down, &counterEpoch, &rawUp, &rawDown, &rowProcessEpoch, &finished)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // the object left the node; nothing reports it any more
+			}
+			if err != nil {
+				return err
+			}
+			reported, err := decodeUint64(counterEpoch)
+			if err != nil {
+				return err
+			}
+			row, err := ledgerRow(up, down, reported, rawUp, rawDown, rowProcessEpoch, finished)
+			if err != nil {
+				return err
+			}
+			if row.ProcessEpoch != processEpoch {
+				// The row holds no sample of this process, so the journal
+				// total cannot be read as growth since one. See above.
+				continue
+			}
+			folded, err := foldSample(row, item.up, item.down, processEpoch)
+			if errors.Is(err, state.ErrCounterRollback) {
+				folded, err = row, nil // the row is already ahead of the journal
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", item.key, err)
+			}
+			// The journal is closed: this is the process's final total. A
+			// collection that read the journal before now may still deliver
+			// its smaller sample, and must find it marked as stale.
+			folded.Finished = true
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+				UPDATE %s SET up_bytes = ?, down_bytes = ?, counter_epoch = ? WHERE %s = ?`, table, keyColumn),
+				folded.Up, folded.Down, encodeUint64(folded.CounterEpoch), item.key); err != nil {
+				return err
+			}
+			if err := saveCounterLedger(ctx, tx, kind, item.key, folded); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	clients, err := read(`SELECT client_key, up_bytes, down_bytes FROM core_client_traffic WHERE process_identity = ?`)
+	if err != nil {
+		return fmt.Errorf("read the journal tail of clients: %w", err)
+	}
+	if err := fold(ledgerClient, "client_runtime", "client_key", clients); err != nil {
+		return fmt.Errorf("fold the journal tail of clients: %w", err)
+	}
+	// One table holds listeners and transit objects. Only listeners have a
+	// durable counter: a transit object's totals belong to the process that
+	// counted them and are reported under its epoch.
+	listeners, err := read(`
+		SELECT listener_key, up_bytes, down_bytes FROM core_listener_traffic
+		WHERE process_identity = ? AND substr(listener_key, 1, 4) = 'lst_'`)
+	if err != nil {
+		return fmt.Errorf("read the journal tail of listeners: %w", err)
+	}
+	if err := fold(ledgerListener, "listener_runtime", "listener_key", listeners); err != nil {
+		return fmt.Errorf("fold the journal tail of listeners: %w", err)
 	}
 	return nil
 }
