@@ -125,10 +125,18 @@ type ClientIdentity struct {
 // materialised client row.
 type ClientRuntime struct {
 	ClientIdentity
-	Present                 bool
-	UpBytes                 int64
-	DownBytes               int64
-	CounterEpoch            uint64
+	Present bool
+	// UpBytes and DownBytes are cumulative across core processes: a core
+	// restart does not reset them. CounterEpoch is the epoch they are reported
+	// under, fixed at the row's first sample.
+	UpBytes      int64
+	DownBytes    int64
+	CounterEpoch uint64
+	// RawUpBytes and RawDownBytes are the last sample read from the core
+	// process ProcessEpoch names. They are local bookkeeping, never reported.
+	RawUpBytes              int64
+	RawDownBytes            int64
+	ProcessEpoch            uint64
 	LiveIPs                 []string
 	Gate                    protocol.GateState
 	BaselineBytes           *int64
@@ -152,9 +160,11 @@ type QuotaGrant struct {
 	NextPeriodHeadroomBytes *int64
 }
 
-// CounterUpdate is a raw cumulative observation from the core. Gate is not an
-// input: the store derives it from the persisted grant and the new counter so
-// callers cannot report a gate that disagrees with enforcement state.
+// CounterUpdate is a raw cumulative observation from one core process, which
+// counts from zero when it starts. CounterEpoch names that process; the store
+// adds what the sample grew by to the row's own cumulative counter. Gate is not
+// an input: the store derives it from the persisted grant and the new counter
+// so callers cannot report a gate that disagrees with enforcement state.
 type CounterUpdate struct {
 	Key          protocol.ClientKey
 	Present      bool
@@ -166,13 +176,16 @@ type CounterUpdate struct {
 
 // ListenerRuntime is the locally-owned cumulative observation for one
 // materialised listener. Listener identity comes from the config document;
-// counters survive restarts and reset only when CounterEpoch advances.
+// counters are cumulative across core processes, like a client's.
 type ListenerRuntime struct {
 	Key          protocol.ListenerKey
 	Present      bool
 	UpBytes      int64
 	DownBytes    int64
 	CounterEpoch uint64
+	RawUpBytes   int64
+	RawDownBytes int64
+	ProcessEpoch uint64
 	UpdatedAtMS  int64
 }
 

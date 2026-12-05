@@ -37,12 +37,39 @@ type ObservationService struct {
 	mu      sync.Mutex
 	failing bool
 	episode uint64
+	// observing admits one observation at a time; see acquire.
+	observing sync.Mutex
+}
+
+// observationRetry is how often a waiting observation looks again.
+const observationRetry = 5 * time.Millisecond
+
+// acquire admits one observation at a time. The sync loop observes before a
+// full report and the core runtime before it replaces the core; two samples
+// persisted out of order would have the later one refused as a rollback. A
+// caller waits no longer than its context allows, which is what keeps a slow
+// sample in one place from holding a deployment in the other.
+func (s *ObservationService) acquire(ctx context.Context) error {
+	for !s.observing.TryLock() {
+		timer := time.NewTimer(observationRetry)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
 }
 
 func (s *ObservationService) Observe(ctx context.Context) (ObservationResult, error) {
 	if s.Telemetry == nil || s.Store == nil || s.Issues == nil || s.Status == nil {
 		return ObservationResult{}, errors.New("telemetry, state store, issue sink, and core status are required")
 	}
+	if err := s.acquire(ctx); err != nil {
+		return ObservationResult{}, err
+	}
+	defer s.observing.Unlock()
 	if _, err := s.Store.CoreDeployment(ctx); errors.Is(err, state.ErrNotFound) {
 		return ObservationResult{}, nil
 	} else if err != nil {
@@ -122,9 +149,10 @@ func (s *ObservationService) fail(ctx context.Context, failure error) (Observati
 // first sample after a start the cache is empty and nothing is reported, which
 // the panel reads as "not measured", never as zero.
 //
-// On sing-box the samples come from its durable connection ledger, which still
-// starts transit totals from zero with each core process: the counter epoch
-// changes, and the panel books a new epoch's value in full.
+// On sing-box the samples come from its durable connection ledger, which
+// starts every total from zero with each core process, like a core's own
+// counters: the counter epoch changes, and the panel books a new epoch's
+// transit value in full.
 type ForwardCounterCache struct {
 	mu       sync.Mutex
 	counters []protocol.ForwardCounters

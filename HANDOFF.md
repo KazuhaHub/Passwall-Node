@@ -368,7 +368,9 @@ Agent 总是声明 `sync.gzip.v1`（`staticCapabilities`），`HTTPSyncer`（`in
 
 重装机器可沿用原 AgentID + 凭据重新取三流，不必重建 PSP server/node/client 行；须停旧实例。
 若公网代理地址改变仍须更新节点地址。清空本地数据库时 counter epoch 使用新的随机正数
-命名空间；已有数据库的 epoch 原样保留，core 后续重启递增。PSP 按 epoch 变化重新 seed
+命名空间；已有数据库里每个 client/listener 行的 epoch 原样保留。core 重启只推进本地的
+进程 epoch：上报的计数器跨 core 进程累计，上报 epoch 在该行首次采样时确定后不再变化
+（中转计数器除外，仍按进程 epoch 上报）。PSP 只在 epoch 变化（重装、行被重建）时重新 seed
 raw baseline，历史 lifetime/period usage 不清零。这只是普通重装的计量衔接，不是 DB/VM
 快照恢复检测。单机真实 Linux/systemd 启动仍需部署验收，脚本返回成功不等于代理已就绪。
 

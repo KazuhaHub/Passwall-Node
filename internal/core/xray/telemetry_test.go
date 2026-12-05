@@ -133,3 +133,50 @@ func TestTelemetryRejectsUnconfirmedProcessBeforeQuery(t *testing.T) {
 		t.Fatalf("error = %v, want confirmed deployment mismatch", err)
 	}
 }
+
+// The counters are read from whatever core answers on the API port. If the
+// core was replaced while the query ran, the answer is the new process's and
+// must not be filed under the old one's epoch: added to the old process's last
+// sample it would be counted, and then counted again as the new process's own.
+func TestTelemetryRejectsASampleTakenAcrossACoreRestart(t *testing.T) {
+	ctx := context.Background()
+	store, err := statesqlite.Open(ctx, filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	artifact := []byte(`{"inbounds":[]}`)
+	digest := fmt.Sprintf("%x", sha256.Sum256(artifact))
+	if err := store.SaveCoreDeployment(ctx, state.CoreDeployment{
+		Engine: "xray", Version: "26.6.27", ConfigDigest: digest,
+		Artifact: artifact, ConfigBody: []byte(`{"listeners":[]}`),
+		RosterBody: []byte(`{"clients":[]}`), AppliedAtMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	status := agentcore.Status{
+		State: agentcore.ProcessRunning, Engine: "xray", Version: "26.6.27", BinaryPath: "/xray",
+		ConfigDigest: digest, LastChangedAt: time.Unix(10, 0),
+	}
+	telemetry, err := NewTelemetry(TelemetryOptions{
+		Store: store, Status: func() agentcore.Status { return status },
+		RunCommand: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) > 1 && args[1] == "statsquery" {
+				// The same configuration, started again while the query ran.
+				status.RestartCount++
+				status.LastChangedAt = time.Unix(11, 0)
+				return []byte(`{"stat":[]}`), nil
+			}
+			return []byte(`{"ips":{}}`), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := telemetry.Collect(ctx); err == nil || !strings.Contains(err.Error(), "restarted") {
+		t.Fatalf("error = %v, want a refusal of the sample taken across a restart", err)
+	}
+	if _, err := telemetry.Collect(ctx); err == nil {
+		t.Fatal("every query restarts the core in this test; a second sample was accepted")
+	}
+}

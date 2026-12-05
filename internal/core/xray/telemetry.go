@@ -120,8 +120,13 @@ func (t *Telemetry) Collect(ctx context.Context) (agentcore.Counters, error) {
 	if err != nil {
 		return agentcore.Counters{}, err
 	}
-	identity := fmt.Sprintf("%s|%s|%s|%d|%d", status.Version, status.BinaryPath, status.ConfigDigest,
-		status.RestartCount, status.LastChangedAt.UnixNano())
+	identity := processIdentity(status)
+	// The answers came from whichever core holds the API port now. A core that
+	// was replaced while the queries ran answered with its successor's
+	// counters, which must not be filed under the process they were asked of.
+	if now := t.status(); now.State != agentcore.ProcessRunning || processIdentity(now) != identity {
+		return agentcore.Counters{}, errors.New("xray restarted while its counters were being read")
+	}
 	epoch, err := t.store.ClaimCoreCounterEpoch(ctx, identity)
 	if err != nil {
 		return agentcore.Counters{}, err
@@ -138,6 +143,11 @@ func (t *Telemetry) Collect(ctx context.Context) (agentcore.Counters, error) {
 	}
 	counters.Links = assembleLinkCounters(linksIn, linksOut, presentLinks, stats, epoch)
 	return counters, nil
+}
+
+func processIdentity(status agentcore.Status) string {
+	return fmt.Sprintf("%s|%s|%s|%d|%d", status.Version, status.BinaryPath, status.ConfigDigest,
+		status.RestartCount, status.LastChangedAt.UnixNano())
 }
 
 func (t *Telemetry) command(ctx context.Context, binary string, args ...string) ([]byte, error) {

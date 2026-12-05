@@ -318,8 +318,9 @@ func TestTelemetryMetersTransitAcrossReconnectAndRestart(t *testing.T) {
 		t.Fatalf("user counters = %+v %+v", got.Clients, got.Listeners)
 	}
 
-	// A new core process: a new counter epoch, transit totals start over and
-	// user totals carry on.
+	// A new core process: a new counter epoch, and every total it samples
+	// starts over. Transit totals are reported like that; a user's sample is
+	// added to the durable counter by the state store.
 	h.status.RestartCount++
 	h.run(t, &connectionEvents{Reset_: true, Events: []*connectionEvent{
 		newConnection("f9", connection{Inbound: "transit-fwd_1", Source: "198.51.100.7:4001", UplinkTotal: 2, DownlinkTotal: 3}),
@@ -340,8 +341,8 @@ func TestTelemetryMetersTransitAcrossReconnectAndRestart(t *testing.T) {
 	if !reflect.DeepEqual(restarted.Forwards, wantForwards) || !reflect.DeepEqual(restarted.Links, wantLinks) {
 		t.Fatalf("restarted counters = %+v", restarted)
 	}
-	if restarted.Clients[0].UpBytes != 8 || restarted.Listeners[0].UpBytes != 8 {
-		t.Fatalf("user totals not carried: %+v %+v", restarted.Clients, restarted.Listeners)
+	if restarted.Clients[0].UpBytes != 0 || restarted.Listeners[0].UpBytes != 0 {
+		t.Fatalf("user sample of a new process does not start from zero: %+v %+v", restarted.Clients, restarted.Listeners)
 	}
 }
 
