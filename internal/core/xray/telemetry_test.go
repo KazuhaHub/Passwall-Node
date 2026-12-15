@@ -186,3 +186,125 @@ func TestTelemetryRejectsASampleTakenAcrossACoreRestart(t *testing.T) {
 		t.Fatal("every query restarts the core in this test; a second sample was accepted")
 	}
 }
+
+// Xray's online-IP map is keyed by its own address string, which wraps an
+// IPv6 address in brackets. Handed to the store as is, that one entry failed
+// the whole counter batch, so no client or listener on the node was metered
+// for as long as an IPv6 user stayed online.
+func TestDecodeOnlineCanonicalizesXrayAddressForms(t *testing.T) {
+	got, err := decodeOnline([]byte(`{"users":[
+		{"email":"one@example.invalid","ips":[
+			{"ip":"[2409:8a5c:6b0:8650::1]"},
+			{"ip":"[2001:db8::2]:443"},
+			{"ip":"192.0.2.1:8443"},
+			{"ip":"::ffff:192.0.2.9"},
+			{"ip":"2001:0db8::3"},
+			{"ip":"[::ffff:192.0.2.10]"},
+			{"ip":"[::1]"}
+		]}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{"one@example.invalid": {
+		"2409:8a5c:6b0:8650::1", "2001:db8::2", "192.0.2.1", "192.0.2.9", "2001:db8::3",
+		"192.0.2.10", "::1",
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("online IPs = %v, want %v", got, want)
+	}
+}
+
+// An online IP is an observation, not usage. One the agent cannot read is
+// left out; it must never cost the node its traffic counters.
+func TestDecodeOnlineSkipsAnAddressItCannotRead(t *testing.T) {
+	got, err := decodeOnline([]byte(`{"users":[
+		{"email":"one@example.invalid","ips":[{"ip":"not-an-address"},{"ip":""},{"ip":"[192.0.2.7]"},{"ip":"192.0.2.1"}]},
+		{"email":"two@example.invalid","ips":[{"ip":"[not-v6]"}]}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{"one@example.invalid": {"192.0.2.1"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("online IPs = %v, want %v", got, want)
+	}
+}
+
+// End to end through the store: a bracketed IPv6 online user must not stop
+// the counter batch from committing.
+func TestTelemetryWithBracketedIPv6OnlineUserStillCommitsCounters(t *testing.T) {
+	ctx := context.Background()
+	store, err := statesqlite.Open(ctx, filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	listener, client := protocol.NewListenerKey(1), protocol.NewClientKey(3)
+	configBody, _ := json.Marshal(protocol.ConfigBody{Listeners: []protocol.Listener{{Key: listener}}})
+	rosterBody, _ := json.Marshal(protocol.RosterBody{Clients: []protocol.Client{
+		{Key: client, Subject: protocol.NewSubjectKey(7), Credentials: protocol.Credential{Username: "one@example.invalid"}},
+	}})
+	artifact := []byte(`{"inbounds":[{"tag":"psp-lst_1","settings":{"clients":[{"email":"one@example.invalid"}]}}]}`)
+	digest := fmt.Sprintf("%x", sha256.Sum256(artifact))
+	if err := store.SaveCoreDeployment(ctx, state.CoreDeployment{
+		Engine: "xray", Version: "26.6.27", ConfigDigest: digest,
+		Artifact: artifact, ConfigBody: configBody, RosterBody: rosterBody, AppliedAtMS: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureClient(ctx, state.ClientIdentity{Key: client, Subject: protocol.NewSubjectKey(7)}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureListener(ctx, listener, 1); err != nil {
+		t.Fatal(err)
+	}
+	status := agentcore.Status{
+		State: agentcore.ProcessRunning, Engine: "xray", Version: "26.6.27", BinaryPath: "/xray",
+		ConfigDigest: digest, StartedAt: time.Unix(10, 0),
+	}
+	telemetry, err := NewTelemetry(TelemetryOptions{
+		Store: store, Status: func() agentcore.Status { return status },
+		RunCommand: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if len(args) > 1 && args[1] == "statsquery" {
+				return []byte(`{"stat":[
+					{"name":"user>>>one@example.invalid>>>traffic>>>uplink","value":11},
+					{"name":"user>>>one@example.invalid>>>traffic>>>downlink","value":12},
+					{"name":"inbound>>>psp-lst_1>>>traffic>>>uplink","value":13},
+					{"name":"inbound>>>psp-lst_1>>>traffic>>>downlink","value":14}
+				]}`), nil
+			}
+			return []byte(`{"users":[{"email":"one@example.invalid","ips":[{"ip":"[2409:8a5c:6b0:8650::1]"}]}]}`), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counters, err := telemetry.Collect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := state.CounterBatch{}
+	for _, c := range counters.Clients {
+		batch.Clients = append(batch.Clients, state.CounterUpdate{
+			Key: c.Key, Present: c.Present, UpBytes: c.UpBytes, DownBytes: c.DownBytes,
+			CounterEpoch: c.CounterEpoch, LiveIPs: c.LiveIPs,
+		})
+	}
+	for _, l := range counters.Listeners {
+		batch.Listeners = append(batch.Listeners, state.ListenerCounterUpdate{
+			Key: l.Key, Present: l.Present, UpBytes: l.UpBytes, DownBytes: l.DownBytes, CounterEpoch: l.CounterEpoch,
+		})
+	}
+	if _, err := store.ApplyCounterBatch(ctx, batch, 2); err != nil {
+		t.Fatalf("counter batch with a bracketed IPv6 online user: %v", err)
+	}
+	persisted, err := store.Client(ctx, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.UpBytes != 11 || persisted.DownBytes != 12 ||
+		!reflect.DeepEqual(persisted.LiveIPs, []string{"2409:8a5c:6b0:8650::1"}) {
+		t.Fatalf("persisted client = up %d down %d IPs %v", persisted.UpBytes, persisted.DownBytes, persisted.LiveIPs)
+	}
+}

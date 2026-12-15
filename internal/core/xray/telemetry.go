@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -346,13 +347,43 @@ func decodeOnline(body []byte) (map[string][]string, error) {
 			return nil, fmt.Errorf("Xray returned duplicate online user %q", user.Email)
 		}
 		for _, entry := range user.IPs {
-			if entry.IP == "" {
-				return nil, fmt.Errorf("Xray returned an empty online IP for %q", user.Email)
+			// An online IP is an observation, not usage: one the agent cannot
+			// read is left out rather than failing the sample. The store
+			// rejects an address it cannot parse for the whole counter batch,
+			// so passing it through would stop metering every client and
+			// listener on the node for as long as that user stayed online.
+			// That includes "": Xray reports a unix-socket peer by its socket
+			// name, which can be empty.
+			address, ok := parseOnlineIP(entry.IP)
+			if !ok {
+				continue
 			}
-			result[user.Email] = append(result[user.Email], entry.IP)
+			result[user.Email] = append(result[user.Email], address)
 		}
 	}
 	return result, nil
+}
+
+// parseOnlineIP reads an address as Xray's online-IP map writes it and returns
+// it in canonical form, as the sing-box path does for its source addresses.
+// Xray keys the map by its own address string, which wraps an IPv6 address in
+// brackets ("[2001:db8::1]"); a host:port form is accepted too, so a later
+// Xray that adds the port does not silently drop every address.
+func parseOnlineIP(value string) (string, bool) {
+	if address, err := netip.ParseAddr(value); err == nil {
+		return address.Unmap().String(), true
+	}
+	if addrPort, err := netip.ParseAddrPort(value); err == nil {
+		return addrPort.Addr().Unmap().String(), true
+	}
+	if inner, bracketed := strings.CutPrefix(value, "["); bracketed {
+		if inner, closed := strings.CutSuffix(inner, "]"); closed {
+			if address, err := netip.ParseAddr(inner); err == nil && address.Is6() {
+				return address.Unmap().String(), true
+			}
+		}
+	}
+	return "", false
 }
 
 func assembleCounters(
