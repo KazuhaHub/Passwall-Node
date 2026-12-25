@@ -230,3 +230,20 @@ func TestAFailureThatReturnsIsReportedAgain(t *testing.T) {
 		t.Fatalf("distinct reports = %d in %+v", len(keys), rig.issues)
 	}
 }
+
+// The panel tells issues apart by their detail, so a standing failure must read
+// the same from one try, and one agent run, to the next.
+func TestTheDetailOfAStandingFailureDoesNotChange(t *testing.T) {
+	rig := newAssetRig(t)
+	if err := os.MkdirAll(filepath.Join(rig.beside, "in-the-way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := rig.runtime(t).Converge(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(rig.issues) != 2 || rig.issues[0].Detail != rig.issues[1].Detail || !strings.Contains(rig.issues[0].Detail, rig.beside) {
+		t.Fatalf("issues = %+v", rig.issues)
+	}
+}

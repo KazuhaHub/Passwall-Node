@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -811,12 +812,18 @@ func (r *Runtime) ensureAssets(ctx context.Context) {
 	}
 	code := agent.LocalIssueSourceSetFileFailed
 	if _, recordErr := r.issues.Record(ctx, agent.LocalIssue{
-		Kind: code, Stream: protocol.StreamConfig, Detail: err.Error(),
+		Kind: code, Stream: protocol.StreamConfig,
+		// The panel tells issues apart by their detail; the log above keeps the
+		// temporary file's name.
+		Detail:    assetTempName.ReplaceAllString(err.Error(), ".asset-tmp"),
 		DedupeKey: fmt.Sprintf("%s:%d:%d", code, r.assetFailedAt, r.assetFailures),
 	}); recordErr != nil && r.warnf != nil {
 		r.warnf("record %s: %v", code, recordErr)
 	}
 }
+
+// assetTempName matches the temporary file agentcore.WriteAssets renames from.
+var assetTempName = regexp.MustCompile(`\.asset-[0-9]+`)
 
 // policyCausedRejection answers whether the core's refusal of a candidate was
 // the policy's doing: the same snapshot without the policy compiles and passes
