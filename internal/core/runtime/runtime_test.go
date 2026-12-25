@@ -66,6 +66,9 @@ type supervisorStub struct {
 }
 
 func (s *supervisorStub) Run(context.Context) error { return nil }
+func (s *supervisorStub) EnsureAssets(context.Context) error {
+	return nil
+}
 func (s *supervisorStub) Apply(context.Context, agentcore.Artifact) error {
 	return errors.New("unexpected Apply call")
 }

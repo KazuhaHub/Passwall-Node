@@ -175,6 +175,7 @@ func run(arguments []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	installer.SweepLeftovers()
 	// Preserve the v1 on-disk location across the multi-core upgrade. The
 	// directory name is legacy-only; its contents are core-neutral artifacts.
 	stateDir := filepath.Join(parsed.DataDir, "runtime", "xray")
@@ -185,6 +186,10 @@ func run(arguments []string, stdout, stderr io.Writer) error {
 	supervisor, err := process.NewSupervisor(process.Options{
 		Engine: initial.Engine, Binary: initial.BinaryPath, Version: initial.Version,
 		StateDir: stateDir,
+		CopyDirectories: func() []string {
+			directories, _ := filepath.Glob(install.VersionDir(coreRoot, "xray", "*"))
+			return directories
+		},
 		Commands: coreCommand,
 		Stdout:   stdout, Stderr: stderr,
 		Events:                     eventRing,

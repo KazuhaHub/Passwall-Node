@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Asset is a data file a configuration needs beside it. Its name carries the
@@ -172,6 +174,59 @@ func PruneAssets(directory string, configs ...[]byte) {
 			_ = os.Remove(filepath.Join(directory, name))
 		}
 	}
+}
+
+// assetRehashInterval is how often AssetKeeper reads a file whose size and time
+// have not changed.
+const assetRehashInterval = time.Hour
+
+// AssetKeeper restores files that were lost or damaged under a running core,
+// cheaply enough to be asked on every convergence: a stat, and the content only
+// when the stat changed or the last reading is assetRehashInterval old.
+type AssetKeeper struct {
+	// Now is the clock; nil means time.Now.
+	Now  func() time.Time
+	mu   sync.Mutex
+	seen map[string]assetStamp
+}
+
+type assetStamp struct {
+	size     int64
+	modified time.Time
+	read     time.Time
+}
+
+// Keep makes every asset present and intact in directory.
+func (k *AssetKeeper) Keep(directory string, assets []Asset) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	now := time.Now
+	if k.Now != nil {
+		now = k.Now
+	}
+	for _, asset := range assets {
+		path := filepath.Join(directory, asset.Name)
+		if stamp, known := k.seen[path]; known && now().Sub(stamp.read) < assetRehashInterval {
+			info, err := os.Lstat(path)
+			if err == nil && info.Mode().IsRegular() && info.Size() == stamp.size && info.ModTime().Equal(stamp.modified) {
+				continue
+			}
+		}
+		delete(k.seen, path)
+		// This reads the file and rewrites it if it is not what it should be.
+		if err := WriteAssets(directory, []Asset{asset}); err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if k.seen == nil {
+			k.seen = map[string]assetStamp{}
+		}
+		k.seen[path] = assetStamp{size: info.Size(), modified: info.ModTime(), read: now()}
+	}
+	return nil
 }
 
 // xrayAssetVariables are the two names Xray reads its asset directory from. The

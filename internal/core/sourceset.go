@@ -9,14 +9,14 @@ import (
 )
 
 // SourceRef is what a planned rule matches its source against when that is not
-// its own SourceCIDRs: one set of the compile's SourceSets, or (Not) every
+// plain SourceCIDRs: one set of the compile's SourceSets, or (Not) every
 // source outside it.
 type SourceRef struct {
 	Set int
 	Not bool
 }
 
-// SourceSet is the union of some rules' countries and SourceCIDRs: sorted, and
+// SourceSet is the union of some rules' countries and SourceExtraCIDRs: sorted, and
 // with nothing contained in another entry.
 type SourceSet struct {
 	Prefixes []netip.Prefix
@@ -24,9 +24,11 @@ type SourceSet struct {
 	Negated bool
 }
 
-// PlanSourceSets moves every rule that names countries, or negates its source,
-// onto a source set: the rule gets a Source and loses its own source fields.
-// Other rules are left exactly as they were.
+// PlanSourceSets moves every rule that uses the source set fields
+// (SourceCountries, SourceExtraCIDRs, SourceNot) onto a source set: the rule
+// gets a Source and loses those fields. Such a rule never carries SourceCIDRs
+// (see protocol.CapabilitySourceCountries). Other rules are left exactly as
+// they were.
 //
 // ONE RULE, ONE SET. A core ORs the separate source conditions of a rule, so
 // "not in the countries" next to "not in the CIDRs" would mean "outside either"
@@ -40,7 +42,7 @@ func PlanSourceSets(plan *PolicyPlan, countries []protocol.CountryRanges) ([]Sou
 	entries := 0
 	for position, planned := range plan.Rules {
 		rule := planned.Rule
-		if len(rule.SourceCountries) == 0 && !rule.SourceNot {
+		if len(rule.SourceCountries) == 0 && len(rule.SourceExtraCIDRs) == 0 && !rule.SourceNot {
 			continue
 		}
 		var union []netip.Prefix
@@ -59,7 +61,7 @@ func PlanSourceSets(plan *PolicyPlan, countries []protocol.CountryRanges) ([]Sou
 			}
 			union = append(union, prefixes...)
 		}
-		for _, text := range rule.SourceCIDRs {
+		for _, text := range rule.SourceExtraCIDRs {
 			prefix, err := netip.ParsePrefix(text)
 			if err != nil {
 				return nil, sourceSetError(fmt.Errorf("rule %s: %w", rule.ID, err))
@@ -86,7 +88,7 @@ func PlanSourceSets(plan *PolicyPlan, countries []protocol.CountryRanges) ([]Sou
 			rules = slices.Clone(plan.Rules)
 		}
 		rules[position].Source = &SourceRef{Set: set, Not: rule.SourceNot}
-		rules[position].Rule.SourceCIDRs, rules[position].Rule.SourceCountries, rules[position].Rule.SourceNot = nil, nil, false
+		rules[position].Rule.SourceExtraCIDRs, rules[position].Rule.SourceCountries, rules[position].Rule.SourceNot = nil, nil, false
 	}
 	if rules != nil {
 		plan.Rules = rules

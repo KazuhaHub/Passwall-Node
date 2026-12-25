@@ -268,6 +268,18 @@ func (i *Installer) Install(ctx context.Context, request Request) (Installation,
 	return result, nil
 }
 
+// SweepLeftovers removes the source set directories that an interrupted
+// verification left beside a core. Call it before anything uses the installer.
+func (i *Installer) SweepLeftovers() {
+	versions := filepath.Join(i.rootDir, "*", "versions", "*")
+	for _, pattern := range []string{versions, filepath.Join(versions, "*")} {
+		leftovers, _ := filepath.Glob(filepath.Join(pattern, ".verify-assets-*"))
+		for _, leftover := range leftovers {
+			_ = os.RemoveAll(leftover)
+		}
+	}
+}
+
 // AssetFor is the asset of release this installer would install: the one for
 // its OS, architecture and host C library.
 func (i *Installer) AssetFor(release corecatalog.Release) (corecatalog.Asset, error) {

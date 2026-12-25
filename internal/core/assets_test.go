@@ -7,6 +7,7 @@ import (
 	goruntime "runtime"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestAssetNameIsItsContent(t *testing.T) {
@@ -109,5 +110,49 @@ func TestAssetEnvironmentReplacesEverySpellingOfXraysAssetLocation(t *testing.T)
 	want := []string{"PATH=/bin", "XRAY_LOCATION_ASSET=/mine"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("environment = %v, want %v", got, want)
+	}
+}
+
+// The routine check reads only the file's size and time; the content is hashed
+// when those change and otherwise once in a while.
+func TestAssetKeeperHashesOnlyWhenTheFileChangedOrIsDue(t *testing.T) {
+	dir := t.TempDir()
+	asset := NewSourceAsset([]byte("ranges"))
+	now := time.Unix(1000, 0)
+	keeper := &AssetKeeper{Now: func() time.Time { return now }}
+	keep := func() {
+		t.Helper()
+		if err := keeper.Keep(dir, []Asset{asset}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep()
+	path := filepath.Join(dir, asset.Name)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same size, same time: only a hash can tell.
+	if err := os.WriteFile(path, []byte("rangez"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	keep()
+	if err := CheckAssets(dir, []string{asset.Name}); err == nil {
+		t.Fatal("the content was read although nothing about the file changed")
+	}
+	now = now.Add(assetRehashInterval)
+	keep()
+	if err := CheckAssets(dir, []string{asset.Name}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keep()
+	if err := CheckAssets(dir, []string{asset.Name}); err != nil {
+		t.Fatal(err)
 	}
 }

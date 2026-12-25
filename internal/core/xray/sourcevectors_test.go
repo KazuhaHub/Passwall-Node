@@ -16,7 +16,7 @@ func TestCompiledSourceRulesAgreeWithTheConformanceVectors(t *testing.T) {
 	ran := 0
 	for _, vector := range conformance.DestinationMatchVectors {
 		if vector.Input.Source == "" || !slices.ContainsFunc(vector.Policy.Rules, func(rule protocol.DestinationRule) bool {
-			return len(rule.SourceCountries) > 0 || rule.SourceNot
+			return len(rule.SourceCountries) > 0 || len(rule.SourceExtraCIDRs) > 0 || rule.SourceNot
 		}) {
 			continue
 		}

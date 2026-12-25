@@ -156,6 +156,9 @@ type Supervisor interface {
 	// Validate runs the core's own check on a candidate without deploying it,
 	// leaving the running core and the status untouched.
 	Validate(context.Context, Deployment) error
+	// EnsureAssets puts back the files of the configuration the core is to run,
+	// where they are lost or damaged, without touching the core.
+	EnsureAssets(context.Context) error
 	Status() Status
 	// ProcessHandle reports the identity of the core currently running under
 	// this supervisor. False means no core is running — a business state that a

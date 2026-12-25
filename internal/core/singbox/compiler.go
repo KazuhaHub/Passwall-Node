@@ -137,6 +137,8 @@ func (c Compiler) Compile(ctx context.Context, snapshot agentcore.Snapshot) (age
 	served := make([]protocol.ListenerKey, 0, len(listeners))
 	// guardable are the served listeners the source guard can judge.
 	var guardable []protocol.ListenerKey
+	// unfit says why the others are not: their clients can set the address.
+	unfit := map[protocol.ListenerKey]string{}
 	for _, listener := range listeners {
 		if err := ctx.Err(); err != nil {
 			return agentcore.Artifact{}, err
@@ -168,6 +170,7 @@ func (c Compiler) Compile(ctx context.Context, snapshot agentcore.Snapshot) (age
 		// compiled again without those clients, so a duplicate that only they
 		// masked is judged on its own.
 		if _, carried := inbound["transport"]; carried {
+			unfit[listener.Key] = agentcore.UnguardableForwardedFor
 			if kept, dropped := agentcore.SplitAllowGuarded(clients, snapshot.Now); len(dropped) > 0 {
 				rejected = rejected[:mark]
 				for _, client := range dropped {
@@ -208,8 +211,10 @@ func (c Compiler) Compile(ctx context.Context, snapshot agentcore.Snapshot) (age
 	}
 	// A routed listener's rules are built by applyRoutes; the policy covers the
 	// rest (see applyPolicy). Without routes this is exactly what it was.
+	var policyPlan agentcore.PolicyPlan
 	if snapshot.DestinationPolicy != nil || len(transit.Routes) > 0 {
-		if err := c.applyPolicy(&result, snapshot, served, transit); err != nil {
+		var err error
+		if policyPlan, err = c.applyPolicy(&result, snapshot, served, transit); err != nil {
 			return agentcore.Artifact{}, err
 		}
 	}
@@ -246,7 +251,8 @@ func (c Compiler) Compile(ctx context.Context, snapshot agentcore.Snapshot) (age
 		}
 	}
 	digest := sha256.Sum256(encoded)
-	return agentcore.Artifact{Config: encoded, Digest: hex.EncodeToString(digest[:]), Rejected: agentcore.DedupeRejected(rejected)}, nil
+	issues := agentcore.SourceRuleIssues(policyPlan, served, unfit)
+	return agentcore.Artifact{Config: encoded, Digest: hex.EncodeToString(digest[:]), Issues: issues, Rejected: agentcore.DedupeRejected(rejected)}, nil
 }
 
 // compileForward relays the port to the target unchanged: a direct inbound

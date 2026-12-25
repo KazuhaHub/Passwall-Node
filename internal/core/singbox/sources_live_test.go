@@ -31,7 +31,7 @@ func TestSourceCountriesEnforcedByRealSingBox(t *testing.T) {
 		}
 		artifact, err := (Compiler{
 			APIListen: fmt.Sprintf("127.0.0.1:%d", policylive.FreePort(t)), APISecret: testAPISecret,
-		}).Compile(context.Background(), policylive.SourceSnapshot(test, spec("127.0.0.1", ports[0]), spec("::1", ports[1])))
+		}).Compile(context.Background(), policylive.SourceSnapshot(test, spec(test.Listen4(), ports[0]), spec("::1", ports[1])))
 		if err != nil {
 			t.Fatal(err)
 		}

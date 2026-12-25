@@ -68,15 +68,15 @@ import (
 // once the egress split has run on the rest. A rule scoped to exits
 // (DestinationRule.Exits) applies here only to the listeners whose default exit
 // is one of them. A nil policy is allowed when there are routes.
-func (c Compiler) applyPolicy(result *config, snapshot agentcore.Snapshot, served []protocol.ListenerKey, transit agentcore.TransitPlan) error {
+func (c Compiler) applyPolicy(result *config, snapshot agentcore.Snapshot, served []protocol.ListenerKey, transit agentcore.TransitPlan) (agentcore.PolicyPlan, error) {
 	plan, err := agentcore.PlanPolicy(snapshot.DestinationPolicy, snapshot.Clients, served, singboxUsername)
 	if err != nil {
-		return err
+		return plan, err
 	}
 	setEntries := 0
 	if policy := snapshot.DestinationPolicy; policy != nil {
 		if setEntries, err = applySourceSets(result, &plan, policy.Countries); err != nil {
-			return err
+			return plan, err
 		}
 	}
 	routed := len(transit.Routes) > 0
@@ -104,11 +104,11 @@ func (c Compiler) applyPolicy(result *config, snapshot agentcore.Snapshot, serve
 	if routed {
 		var err error
 		if result.routed, err = c.applyRoutes(result, plan, transit.RouteGroups(served), sniff, setEntries); err != nil {
-			return err
+			return plan, err
 		}
 	}
 	result.Route["rules"] = rules
-	return nil
+	return plan, nil
 }
 
 // insertResolve puts one {"action":"resolve"} immediately before the first rule,

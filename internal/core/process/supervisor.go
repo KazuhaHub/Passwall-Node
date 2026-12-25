@@ -57,6 +57,11 @@ type Options struct {
 	CheckTimeout time.Duration
 	StartGrace   time.Duration
 	StopTimeout  time.Duration
+	// CopyDirectories lists the directories of installed cores that may hold a
+	// copy of source set files (see handleApply); copies no configuration of
+	// theirs needs are removed from them after a switch. Nil means only the
+	// running core's own directory is ever cleaned.
+	CopyDirectories func() []string
 	// Events records core lifecycle transitions for a later diagnostic. NIL
 	// RECORDS NOTHING, which is what a build without one should do.
 	Events nodeevent.Recorder
@@ -118,6 +123,7 @@ type Supervisor struct {
 	options Options
 
 	applyMu      sync.Mutex
+	keeper       agentcore.AssetKeeper
 	mu           sync.RWMutex
 	status       agentcore.Status
 	started      bool
@@ -128,6 +134,8 @@ type Supervisor struct {
 	apply        chan applyRequest
 	activeEngine string
 	activeBinary string
+	// assets are the files of the current configuration, under mu.
+	assets []agentcore.Asset
 	// handle names the running core for host telemetry. It is set once a start
 	// has survived its grace period and cleared wherever the child is known to
 	// be gone.
@@ -371,6 +379,8 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 		}
 	} else if len(config) != 0 {
 		s.setDigest(current.Digest)
+		current.Assets = s.loadAssets(current.Config, currentBinary)
+		s.holdAssets(current.Assets)
 	}
 
 	var child *managedProcess
@@ -520,6 +530,7 @@ func (s *Supervisor) handleApply(
 	configPath string,
 ) (agentcore.Artifact, string, string, string, *managedProcess) {
 	finish := func(err error) (agentcore.Artifact, string, string, string, *managedProcess) {
+		s.holdAssets(current.Assets)
 		request.done <- err
 		return current, currentEngine, currentBinary, currentVersion, child
 	}
@@ -529,19 +540,22 @@ func (s *Supervisor) handleApply(
 	if err := agentcore.WriteAssets(s.assetDirectory(), deployment.Artifact.Assets); err != nil {
 		return finish(err)
 	}
-	// A second copy beside the core, where Xray looks when it is given no
-	// directory: a release from before source sets starts the stored
-	// configuration that way, and an agent rolled back to it must still come
-	// up. Best effort; nothing here reads it.
+	// A SECOND COPY BESIDE THE CORE, where Xray looks when it is given no
+	// directory. An agent rolled back to a release from before source sets
+	// checks the stored compiled configuration with the core BEFORE it reads
+	// any policy, without XRAY_LOCATION_ASSET; a core that cannot open the file
+	// then fails that check, which is fatal, on every start. With the copy it
+	// starts, keeps enforcing the rule, and refuses the new policy fields when
+	// it next compiles. A failure here is reported by EnsureAssets, which the
+	// runtime calls after every deployment and convergence.
 	_ = agentcore.WriteAssets(filepath.Dir(deployment.BinaryPath), deployment.Artifact.Assets)
 	if deployment.Artifact.Digest == current.Digest && deployment.Engine == currentEngine && deployment.BinaryPath == currentBinary &&
 		deployment.Version == currentVersion && child != nil {
+		current.Assets = deployment.Artifact.Assets
 		return finish(nil)
 	}
 	oldConfig := append([]byte(nil), current.Config...)
 	oldDigest := current.Digest
-	// A configuration read back from disk carries no asset data; its files are
-	// still in the directory, which is pruned only after a successful switch.
 	oldAssets := current.Assets
 	oldEngine := currentEngine
 	oldBinary := currentBinary
@@ -603,6 +617,49 @@ func (s *Supervisor) handleApply(
 	return finish(applyErr)
 }
 
+// EnsureAssets implements agentcore.Supervisor. The copy beside the core is
+// restored too, and a failure to write it is returned like any other.
+func (s *Supervisor) EnsureAssets(context.Context) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.mu.RLock()
+	assets, binary := s.assets, s.activeBinary
+	s.mu.RUnlock()
+	if len(assets) == 0 {
+		return nil
+	}
+	var failed []error
+	if err := s.keeper.Keep(s.assetDirectory(), assets); err != nil {
+		failed = append(failed, fmt.Errorf("source set file: %w", err))
+	}
+	if err := s.keeper.Keep(filepath.Dir(binary), assets); err != nil {
+		failed = append(failed, fmt.Errorf("source set file copy beside the core: %w", err))
+	}
+	return errors.Join(failed...)
+}
+
+func (s *Supervisor) holdAssets(assets []agentcore.Asset) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.assets = assets
+}
+
+// loadAssets reads the data of the files a configuration from disk names, from
+// the state directory or else the copy beside the core. Nil when neither is
+// intact; the start then fails for the missing file.
+func (s *Supervisor) loadAssets(config []byte, binary string) []agentcore.Asset {
+	names := agentcore.ReferencedAssets(config)
+	if len(names) == 0 {
+		return nil
+	}
+	for _, directory := range []string{s.assetDirectory(), filepath.Dir(binary)} {
+		if assets, err := agentcore.LoadAssets(directory, names); err == nil {
+			return assets
+		}
+	}
+	return nil
+}
+
 func (s *Supervisor) assetDirectory() string {
 	return AssetDirectory(s.options.StateDir)
 }
@@ -615,7 +672,19 @@ func (s *Supervisor) pruneAssets(binary string, current []byte) {
 		return
 	}
 	agentcore.PruneAssets(s.assetDirectory(), current, previous)
-	agentcore.PruneAssets(filepath.Dir(binary), current, previous)
+	beside := filepath.Dir(binary)
+	agentcore.PruneAssets(beside, current, previous)
+	if s.options.CopyDirectories == nil {
+		return
+	}
+	// Copies serve only the configuration an agent would start from, which the
+	// running core's directory holds: other versions' directories, and every
+	// Xray one once the node runs sing-box, need none.
+	for _, directory := range s.options.CopyDirectories() {
+		if directory != beside {
+			agentcore.PruneAssets(directory)
+		}
+	}
 }
 
 // withAssets gives command the files artifact's configuration names, written

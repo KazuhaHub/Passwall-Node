@@ -82,6 +82,10 @@ type Runtime struct {
 	audit           AuditRoster
 	issues          agent.IssueSink
 	convergeMu      sync.Mutex
+	// The source set file failure now standing, under convergeMu.
+	assetFailure  string
+	assetFailures int
+	assetFailedAt int64
 	// beforeStop reads the running core's counters one last time before a
 	// deployment replaces it. converge reads it under convergeMu.
 	beforeStop        func(context.Context) (bool, error)
@@ -441,6 +445,8 @@ func (r *Runtime) runSingle(ctx context.Context, operation func(agent.RuntimeRou
 func (r *Runtime) Converge(ctx context.Context) error {
 	r.convergeMu.Lock()
 	defer r.convergeMu.Unlock()
+	// Runs before the unlock, on every way out.
+	defer r.ensureAssets(ctx)
 	return r.converge(ctx)
 }
 
@@ -774,6 +780,42 @@ func (r *Runtime) converge(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// ensureAssets looks after the files of the configuration the core is to run,
+// however the round went: a refused new configuration leaves the old one in
+// force. A failure never fails the round; it is reported, once for as long as
+// it stays the same, and tried again at the next one. Callers hold convergeMu.
+func (r *Runtime) ensureAssets(ctx context.Context) {
+	err := r.supervisor.EnsureAssets(ctx)
+	if err == nil {
+		r.assetFailure = ""
+		return
+	}
+	if r.warnf != nil {
+		r.warnf("%v", err)
+	}
+	if r.issues == nil {
+		return
+	}
+	// Which files are failing; the text after them differs from try to try.
+	var failing []string
+	for _, line := range strings.Split(err.Error(), "\n") {
+		what, _, _ := strings.Cut(line, ":")
+		failing = append(failing, what)
+	}
+	if signature := strings.Join(failing, ","); r.assetFailure != signature {
+		r.assetFailure = signature
+		r.assetFailures++
+		r.assetFailedAt = r.now().UnixMilli()
+	}
+	code := agent.LocalIssueSourceSetFileFailed
+	if _, recordErr := r.issues.Record(ctx, agent.LocalIssue{
+		Kind: code, Stream: protocol.StreamConfig, Detail: err.Error(),
+		DedupeKey: fmt.Sprintf("%s:%d:%d", code, r.assetFailedAt, r.assetFailures),
+	}); recordErr != nil && r.warnf != nil {
+		r.warnf("record %s: %v", code, recordErr)
+	}
 }
 
 // policyCausedRejection answers whether the core's refusal of a candidate was

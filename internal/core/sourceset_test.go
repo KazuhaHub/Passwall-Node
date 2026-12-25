@@ -58,11 +58,11 @@ func TestASourceSetIsTheUnionOfCountriesAndCIDRsAndIsShared(t *testing.T) {
 		{Code: "BB", Ranges: packed(t, "192.0.2.0/24")},
 	}
 	policy := []protocol.DestinationRule{
-		{ID: "s1", Action: protocol.RuleBlock, SourceCountries: []string{"AA", "BB"}, SourceCIDRs: []string{"10.1.0.0/16", "198.51.100.0/24"}},
+		{ID: "s1", Action: protocol.RuleBlock, SourceCountries: []string{"AA", "BB"}, SourceExtraCIDRs: []string{"10.1.0.0/16", "198.51.100.0/24"}},
 		{ID: "s3", Action: protocol.RuleBlock, SourceCountries: []string{"BB"}},
 		// The same addresses as s1, written without the CIDR a country already
 		// covers: one set.
-		{ID: "s2", Action: protocol.RuleObserve, SourceCountries: []string{"AA", "BB"}, SourceCIDRs: []string{"198.51.100.0/24"}, SourceNot: true},
+		{ID: "s2", Action: protocol.RuleObserve, SourceCountries: []string{"AA", "BB"}, SourceExtraCIDRs: []string{"198.51.100.0/24"}, SourceNot: true},
 	}
 	plan, sets := plannedSets(t, countries, policy...)
 	if len(sets) != 2 {
@@ -88,14 +88,14 @@ func TestASourceSetIsTheUnionOfCountriesAndCIDRsAndIsShared(t *testing.T) {
 
 func TestANegatedCIDRRuleUsesASet(t *testing.T) {
 	plan, sets := plannedSets(t, nil,
-		protocol.DestinationRule{ID: "s1", Action: protocol.RuleBlock, SourceCIDRs: []string{"203.0.113.0/24"}, SourceNot: true})
+		protocol.DestinationRule{ID: "s1", Action: protocol.RuleBlock, SourceExtraCIDRs: []string{"203.0.113.0/24"}, SourceNot: true})
 	if len(sets) != 1 || plan.Rules[0].Source == nil || !plan.Rules[0].Source.Not {
 		t.Fatalf("plan = %+v, sets = %v", plan.Rules[0], sets)
 	}
 }
 
 func TestPlanningSourceSetsLeavesThePolicyAlone(t *testing.T) {
-	rule := protocol.DestinationRule{ID: "s1", Action: protocol.RuleBlock, SourceCIDRs: []string{"203.0.113.0/24"}, SourceNot: true}
+	rule := protocol.DestinationRule{ID: "s1", Action: protocol.RuleBlock, SourceExtraCIDRs: []string{"203.0.113.0/24"}, SourceNot: true}
 	policy := &protocol.DestinationPolicy{Rules: []protocol.DestinationRule{rule}}
 	plan, err := PlanPolicy(policy, nil, []protocol.ListenerKey{"lst_1"}, nil)
 	if err != nil {
@@ -123,7 +123,7 @@ func TestSourceSetsOverTheBoundRejectThePolicy(t *testing.T) {
 	var rules []protocol.DestinationRule
 	for i, extra := range []string{"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"} {
 		rules = append(rules, protocol.DestinationRule{ID: "s" + string(rune('1'+i)), Action: protocol.RuleBlock,
-			SourceCountries: []string{"AA"}, SourceCIDRs: []string{extra}})
+			SourceCountries: []string{"AA"}, SourceExtraCIDRs: []string{extra}})
 	}
 	policy := &protocol.DestinationPolicy{Rules: rules, Countries: []protocol.CountryRanges{{Code: "AA", Ranges: all}}}
 	plan, err := PlanPolicy(policy, nil, []protocol.ListenerKey{"lst_1"}, nil)

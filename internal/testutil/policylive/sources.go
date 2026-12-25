@@ -26,6 +26,18 @@ type SourceCase struct {
 	BlockObserved bool
 	// Routed gives both listeners routes, so the rule is compiled per segment.
 	Routed bool
+	// DualStack makes the first listener listen on "::" instead of 127.0.0.1,
+	// so the core sees the IPv4 client on an IPv6 socket, as an IPv4-mapped
+	// address unless it unmaps it.
+	DualStack bool
+}
+
+// Listen4 is the address the first listener of the case listens on.
+func (c SourceCase) Listen4() string {
+	if c.DualStack {
+		return "::"
+	}
+	return "127.0.0.1"
 }
 
 // StartSourceFunc starts the core for a case, serving SourceSnapshot's two
@@ -39,8 +51,15 @@ func SourceCases(t *testing.T) []SourceCase {
 	ranges := map[string]string{"AQ": "::1/128", "CN": "127.0.0.0/8", "VA": "192.0.2.0/24"}
 	rule := func(action protocol.RuleAction, not bool, countries []string, cidrs ...string) *protocol.DestinationPolicy {
 		policy := &protocol.DestinationPolicy{Rules: []protocol.DestinationRule{
-			{ID: "s1", Action: action, SourceCountries: countries, SourceCIDRs: cidrs, SourceNot: not},
+			{ID: "s1", Action: action, SourceCountries: countries, SourceNot: not},
 		}}
+		// A plain set of addresses is source_cidrs; beside countries, or
+		// negated, they are source_extra_cidrs.
+		if len(countries) == 0 && !not {
+			policy.Rules[0].SourceCIDRs = cidrs
+		} else {
+			policy.Rules[0].SourceExtraCIDRs = cidrs
+		}
 		for _, code := range countries {
 			packed, err := protocol.PackCountryRanges([]netip.Prefix{netip.MustParsePrefix(ranges[code])})
 			if err != nil {
@@ -63,6 +82,9 @@ func SourceCases(t *testing.T) []SourceCase {
 		{Name: "all but CIDRs", Policy: rule(block, true, nil, "127.0.0.0/8"), From4: true},
 		{Name: "observe a country", Policy: rule(observe, false, cn), From6: true, BlockObserved: true},
 		{Name: "observe all but a country", Policy: rule(observe, true, cn), From4: true, BlockObserved: true},
+		{Name: "dual stack, a country is refused", Policy: rule(block, false, cn), From6: true, DualStack: true},
+		{Name: "dual stack, all but a country", Policy: rule(block, true, cn), From4: true, DualStack: true},
+		{Name: "dual stack, a plain CIDR is refused", Policy: rule(block, false, nil, "127.0.0.0/8"), From6: true, DualStack: true},
 		{Name: "routed, a country is refused", Policy: rule(block, false, cn), From6: true, Routed: true},
 		{Name: "routed, all but an IPv4 only country", Policy: rule(block, true, cn), From4: true, Routed: true},
 	}

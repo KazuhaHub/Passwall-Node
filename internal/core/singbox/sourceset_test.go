@@ -55,8 +55,8 @@ func countrySourcePolicy(t *testing.T) *protocol.DestinationPolicy {
 	return &protocol.DestinationPolicy{
 		Countries: []protocol.CountryRanges{countryTable(t, "CN", "1.0.1.0/24", "2001:250::/31")},
 		Rules: []protocol.DestinationRule{
-			{ID: "s1", Action: protocol.RuleBlock, SourceCountries: []string{"CN"}, SourceCIDRs: []string{"203.0.113.0/24"}},
-			{ID: "s2", Action: protocol.RuleBlock, SourceCountries: []string{"CN"}, SourceCIDRs: []string{"203.0.113.0/24"}, SourceNot: true,
+			{ID: "s1", Action: protocol.RuleBlock, SourceCountries: []string{"CN"}, SourceExtraCIDRs: []string{"203.0.113.0/24"}},
+			{ID: "s2", Action: protocol.RuleBlock, SourceCountries: []string{"CN"}, SourceExtraCIDRs: []string{"203.0.113.0/24"}, SourceNot: true,
 				Inbounds: []protocol.ListenerKey{"lst_1"}},
 		},
 	}
@@ -90,7 +90,7 @@ func TestCountryRulesCompileToOneSharedRuleSet(t *testing.T) {
 // A negated rule must therefore never be one, whatever else it says.
 func TestANegatedRuleKeepsItsInboundOutsideTheInversion(t *testing.T) {
 	policy := &protocol.DestinationPolicy{Rules: []protocol.DestinationRule{
-		{ID: "s1", Action: protocol.RuleObserve, SourceCIDRs: []string{"192.0.2.0/24"}, SourceNot: true},
+		{ID: "s1", Action: protocol.RuleObserve, SourceExtraCIDRs: []string{"192.0.2.0/24"}, SourceNot: true},
 	}}
 	snapshot := routedSnapshot(t, policy)
 	rules := compiledRules(t, snapshot)

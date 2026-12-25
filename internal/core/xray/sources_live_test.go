@@ -92,11 +92,16 @@ func compileSourceCase(t *testing.T, version string, test policylive.SourceCase,
 	}
 	artifact, err := (Compiler{
 		CoreVersion: version, APIListen: fmt.Sprintf("127.0.0.1:%d", policylive.FreePort(t)),
-	}).Compile(context.Background(), policylive.SourceSnapshot(test, spec("127.0.0.1", ports[0]), spec("::1", ports[1])))
+	}).Compile(context.Background(), policylive.SourceSnapshot(test, spec(test.Listen4(), ports[0]), spec("::1", ports[1])))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(artifact.Rejected) != 0 || len(artifact.Assets) != 1 {
+	// Only a plain source_cidrs rule needs no file.
+	files := 1
+	if len(test.Policy.Rules[0].SourceCIDRs) > 0 {
+		files = 0
+	}
+	if len(artifact.Rejected) != 0 || len(artifact.Assets) != files {
 		t.Fatalf("rejected %v, assets %d", artifact.Rejected, len(artifact.Assets))
 	}
 	return artifact

@@ -208,6 +208,8 @@ func (c Compiler) compile(ctx context.Context, snapshot agentcore.Snapshot) (age
 	served := make([]protocol.ListenerKey, 0, len(listeners))
 	// guardable are the served listeners the source guard can judge.
 	var guardable []protocol.ListenerKey
+	// unfit says why the others are not: their clients can set the address.
+	unfit := map[protocol.ListenerKey]string{}
 	// A fronted listener holds no public bind: the front owns that port and the
 	// listener is moved to a loopback port once the transit is planned.
 	var rejected []*agentcore.ObjectError
@@ -250,6 +252,7 @@ func (c Compiler) compile(ctx context.Context, snapshot agentcore.Snapshot) (age
 		// judged on its own.
 		reason := guardUnfit(inbound)
 		if reason != "" {
+			unfit[listener.Key] = reason
 			if kept, dropped := agentcore.SplitAllowGuarded(clients, snapshot.Now); len(dropped) > 0 {
 				rejected = rejected[:mark]
 				for _, client := range dropped {
@@ -343,6 +346,7 @@ func (c Compiler) compile(ctx context.Context, snapshot agentcore.Snapshot) (age
 			return agentcore.Artifact{}, err
 		}
 	}
+	issues = append(issues, agentcore.SourceRuleIssues(policyPlan, served, unfit)...)
 	// The guard goes first so routeTransit, which prepends, ends up ahead of it:
 	// relayed traffic is never judged by it, and it precedes the policy.
 	if err := c.applyGuard(&config, snapshot, guardable); err != nil {

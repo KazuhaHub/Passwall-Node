@@ -177,7 +177,11 @@ func TestSupervisorStaysDownWithoutItsSourceSetUntilItIsDeployedAgain(t *testing
 	} {
 		t.Run(name, func(t *testing.T) {
 			artifact := sourceArtifact("stored", "ranges-a")
-			supervisor, cancel, done := restarted(t, artifact, damage)
+			// No intact copy beside the core to take it from either.
+			supervisor, cancel, done := restarted(t, artifact, func(path string) {
+				damage(path)
+				_ = os.Remove(filepath.Join(filepath.Dir(os.Args[0]), artifact.Assets[0].Name))
+			})
 			defer shutdownSupervisor(t, cancel, done)
 			status := waitState(t, supervisor, agentcore.ProcessDegraded)
 			if _, running := supervisor.ProcessHandle(); running || !strings.Contains(status.LastError, "source set file") {
@@ -248,6 +252,69 @@ func TestSupervisorKeepsACopyBesideTheCoreForAnOlderRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := agentcore.CheckAssets(beside, []string{artifact.Assets[0].Name}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A copy serves an older release starting the confirmed configuration, so it is
+// only needed beside the running core.
+func TestSupervisorRemovesCopiesFromOtherCoreDirectories(t *testing.T) {
+	other := t.TempDir()
+	left := agentcore.NewSourceAsset([]byte("left behind"))
+	if err := agentcore.WriteAssets(other, []agentcore.Asset{left}); err != nil {
+		t.Fatal(err)
+	}
+	supervisor := newTestSupervisorWithOptions(t, func(options *Options) {
+		options.CopyDirectories = func() []string { return []string{other} }
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- supervisor.Run(ctx) }()
+	defer shutdownSupervisor(t, cancel, done)
+	// A switch to a configuration with no source set at all, as to sing-box.
+	if err := supervisor.Apply(t.Context(), testArtifact("plain")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(other, left.Name)); !os.IsNotExist(err) {
+		t.Fatalf("the copy is still there: %v", err)
+	}
+}
+
+// After an agent restart the configuration is read back from disk, without the
+// data of its files. It is taken from whichever copy is intact.
+func TestSupervisorRestoresFilesOfAConfigurationReadFromDisk(t *testing.T) {
+	stateDir := t.TempDir()
+	asset := agentcore.NewSourceAsset([]byte("ranges"))
+	artifact := testArtifact(`{"sourceIP":["ext:` + asset.Name + `:S0"]}`)
+	artifact.Assets = []agentcore.Asset{asset}
+	start := func() (*Supervisor, func()) {
+		supervisor := newTestSupervisorWithOptions(t, func(options *Options) { options.StateDir = stateDir })
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- supervisor.Run(ctx) }()
+		return supervisor, func() { shutdownSupervisor(t, cancel, done) }
+	}
+	supervisor, stop := start()
+	if err := supervisor.Apply(t.Context(), artifact); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	supervisor, stop = start()
+	defer stop()
+	for deadline := time.Now().Add(5 * time.Second); supervisor.Status().State != agentcore.ProcessRunning; {
+		if time.Now().After(deadline) {
+			t.Fatalf("not running: %#v", supervisor.Status())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	path := filepath.Join(AssetDirectory(stateDir), asset.Name)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.EnsureAssets(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentcore.CheckAssets(AssetDirectory(stateDir), []string{asset.Name}); err != nil {
 		t.Fatal(err)
 	}
 }

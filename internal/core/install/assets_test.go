@@ -37,3 +37,28 @@ func TestVerifyGivesTheCoreTheSourceSetsOfTheConfiguration(t *testing.T) {
 		t.Fatalf("verification left files behind: %v %v", left, err)
 	}
 }
+
+// A check that was killed leaves its file directory beside the binary.
+func TestSweepRemovesLeftoverVerificationDirectories(t *testing.T) {
+	root := t.TempDir()
+	left := []string{
+		filepath.Join(root, "xray", "versions", "26.6.27", ".verify-assets-1"),
+		filepath.Join(root, "sing-box", "versions", "1.14.0", "sing-box-1.14.0-linux-amd64", ".verify-assets-2"),
+		filepath.Join(root, "xray", "versions", ".install-26.7.28-3", ".verify-assets-4"),
+	}
+	for _, directory := range left {
+		if err := os.MkdirAll(directory, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installer, err := New(Options{RootDir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	installer.SweepLeftovers()
+	for _, directory := range left {
+		if _, err := os.Stat(directory); !os.IsNotExist(err) {
+			t.Errorf("%s is still there", directory)
+		}
+	}
+}

@@ -132,8 +132,8 @@ func TestCountryRulesCompileToOneEntryInASourceFile(t *testing.T) {
 	policy := &protocol.DestinationPolicy{
 		Countries: []protocol.CountryRanges{countryTable(t, "CN", "1.0.1.0/24", "2001:250::/31")},
 		Rules: []protocol.DestinationRule{
-			{ID: "s1", Action: protocol.RuleBlock, SourceCountries: []string{"CN"}, SourceCIDRs: []string{"203.0.113.0/24"}},
-			{ID: "s2", Action: protocol.RuleBlock, SourceCountries: []string{"CN"}, SourceCIDRs: []string{"203.0.113.0/24"}, SourceNot: true},
+			{ID: "s1", Action: protocol.RuleBlock, SourceCountries: []string{"CN"}, SourceExtraCIDRs: []string{"203.0.113.0/24"}},
+			{ID: "s2", Action: protocol.RuleBlock, SourceCountries: []string{"CN"}, SourceExtraCIDRs: []string{"203.0.113.0/24"}, SourceNot: true},
 		},
 	}
 	config, artifact := compilePolicy(t, policySnapshot(t, policy))
@@ -163,7 +163,7 @@ func TestANegatedSetHoldsBothAddressFamilies(t *testing.T) {
 		{"2001:db8::/32", []string{"0.0.0.0/32", "2001:db8::/32"}},
 	} {
 		policy := &protocol.DestinationPolicy{Rules: []protocol.DestinationRule{
-			{ID: "s1", Action: protocol.RuleBlock, SourceCIDRs: []string{test.cidr}, SourceNot: true},
+			{ID: "s1", Action: protocol.RuleBlock, SourceExtraCIDRs: []string{test.cidr}, SourceNot: true},
 		}}
 		config, artifact := compilePolicy(t, policySnapshot(t, policy))
 		name, sets := sourceFile(t, artifact)

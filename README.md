@@ -164,11 +164,12 @@ Caveats worth repeating to an operator:
 ### Destination policy: sources by country
 
 A source rule may name countries (`source_countries`, their ranges carried once
-per policy in `countries`), which it unions with `source_cidrs`, and may be
-negated (`source_not`: every source NOT in that set). The node declares
-`policy.source.countries.v1` for both engines. A rule with neither compiles as it
-did before. The core holds each distinct set once and every rule or segment
-refers to it:
+per policy in `countries`), which it unions with `source_extra_cidrs`, and may
+be negated (`source_not`: every source NOT in that set). Such a rule never
+carries `source_cidrs`, so an agent from before these fields refuses it instead
+of reading a different rule. The node declares `policy.source.countries.v1` for
+both engines. A plain `source_cidrs` rule compiles as it did before. The core
+holds each distinct set once and every rule or segment refers to it:
 
 - **sing-box** gets an inline rule set. A negated rule is a logical `and` whose
   source member alone is inverted.
@@ -182,11 +183,25 @@ The file lives in `runtime/xray/assets/` under the data directory (0600), named
 by the hash of its content. It is written before a configuration is checked or
 started, and `XRAY_LOCATION_ASSET` points the core there **only** for a
 configuration that names such a file. A core is never started when the file is
-missing or does not match its name; the node reports the core degraded and writes
-the file again from the desired configuration on the next convergence. Files that
-neither the current nor the previous configuration names are removed after a
-successful switch. A second copy is kept beside the Xray executable, where an
-agent rolled back to a release without this feature finds it and can still start.
+missing or does not match its name. Every convergence, online or not, looks at
+the files of the running configuration (size and time; the content hourly or
+when those change) and writes a lost or damaged one again without restarting
+the core; `source_set_file_failed` is reported if it cannot. Files that neither
+the current nor the previous configuration names are removed after a successful
+switch.
+
+A second copy is kept beside the running Xray executable. An agent rolled back
+to a release without this feature checks the stored compiled configuration with
+Xray before it reads any policy, without `XRAY_LOCATION_ASSET`; without the copy
+it would fail that check on every start. With it, it starts, keeps enforcing the
+rule and refuses the new policy fields. Copies in other versions' directories,
+and all of them once the node runs sing-box, are removed.
+
+A source rule judges the address the core sees. On sing-box every HTTP transport
+(WebSocket, HTTPUpgrade, HTTP, gRPC), and on Xray a listener with
+`trustedXForwardedFor` or one that accepts a PROXY header, takes that address
+from the client. The rules are compiled there all the same, and the node reports
+`source_rule_spoofable` for each such listener.
 
 While a country rule is in force, an operator's own `geoip.dat` or `geosite.dat`
 placed beside the Xray executable is not searched, because the asset directory is
