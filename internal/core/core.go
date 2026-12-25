@@ -32,6 +32,10 @@ type Snapshot struct {
 type Artifact struct {
 	Config []byte
 	Digest string
+	// Assets are the files Config references, which must be beside it wherever
+	// it is checked or run. Config names them by their content, so Digest
+	// covers them too.
+	Assets []Asset
 	// Issues are conditions the compile found that do not stop the deployment
 	// but that the operator must be told about. They are not part of Config or
 	// Digest.

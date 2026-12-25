@@ -45,6 +45,16 @@ func TestSupervisorHelperProcess(t *testing.T) {
 	if strings.Contains(string(config), "requires-next") && action != "check-next" && action != "run-next" {
 		os.Exit(93)
 	}
+	// A core that reads a source set finds it where the environment says, or
+	// refuses the configuration, as Xray does.
+	for _, name := range agentcore.ReferencedAssets(config) {
+		if err := agentcore.CheckAssets(os.Getenv("XRAY_LOCATION_ASSET"), []string{name}); err != nil {
+			os.Exit(94)
+		}
+	}
+	if strings.Contains(string(config), "operator-assets") && os.Getenv("XRAY_LOCATION_ASSET") != "/operator" {
+		os.Exit(95)
+	}
 	switch action {
 	case "check", "check-next":
 		if strings.Contains(string(config), "self-kill") {

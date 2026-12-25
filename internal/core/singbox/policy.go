@@ -73,6 +73,12 @@ func (c Compiler) applyPolicy(result *config, snapshot agentcore.Snapshot, serve
 	if err != nil {
 		return err
 	}
+	setEntries := 0
+	if policy := snapshot.DestinationPolicy; policy != nil {
+		if setEntries, err = applySourceSets(result, &plan, policy.Countries); err != nil {
+			return err
+		}
+	}
 	routed := len(transit.Routes) > 0
 	unrouted := transit.Unrouted(served)
 	base := plan.ForBase(unrouted, transit.DefaultExit, routed)
@@ -97,7 +103,7 @@ func (c Compiler) applyPolicy(result *config, snapshot agentcore.Snapshot, serve
 	}
 	if routed {
 		var err error
-		if result.routed, err = c.applyRoutes(result, plan, transit.RouteGroups(served), sniff); err != nil {
+		if result.routed, err = c.applyRoutes(result, plan, transit.RouteGroups(served), sniff, setEntries); err != nil {
 			return err
 		}
 	}
@@ -341,7 +347,7 @@ func policyRule(planned agentcore.PlannedRule) map[string]any {
 	if len(rule.Protocols) > 0 {
 		out["protocol"] = rule.Protocols
 	}
-	return out
+	return matchSource(out, planned.Source)
 }
 
 // splitPorts reads a validated port list. sing-box takes single ports as

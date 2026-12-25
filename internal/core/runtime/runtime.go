@@ -733,6 +733,7 @@ func (r *Runtime) converge(ctx context.Context) error {
 		installed, err = r.installer.Install(ctx, install.Request{
 			Engine: selection.Engine, Version: selection.Version,
 			AcceptRestricted: selection.AllowRestrictedReality, CurrentConfiguration: artifact.Config,
+			Assets: artifact.Assets,
 		})
 		if err != nil {
 			return fmt.Errorf("install %s %s: %w", selection.Engine, selection.Version, err)

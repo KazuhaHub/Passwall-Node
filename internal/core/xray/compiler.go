@@ -80,6 +80,10 @@ type xrayConfig struct {
 	// Routing exists only for a destination policy. Without one the key is
 	// absent and every connection takes the first outbound, as before.
 	Routing map[string]any `json:"routing,omitempty"`
+	// assets are the files the routing rules name, and setEntries how many
+	// ranges they hold; neither is part of the configuration.
+	assets     []agentcore.Asset
+	setEntries int
 }
 
 // Compile compiles the snapshot. A front this engine finds it cannot carry (a
@@ -362,7 +366,7 @@ func (c Compiler) compile(ctx context.Context, snapshot agentcore.Snapshot) (age
 		}
 	}
 	digest := sha256.Sum256(encoded)
-	return agentcore.Artifact{Config: encoded, Digest: hex.EncodeToString(digest[:]), Issues: issues, Rejected: agentcore.DedupeRejected(rejected)}, nil
+	return agentcore.Artifact{Config: encoded, Digest: hex.EncodeToString(digest[:]), Assets: config.assets, Issues: issues, Rejected: agentcore.DedupeRejected(rejected)}, nil
 }
 
 func (c Compiler) compileInbound(release corecatalog.Release, listener protocol.Listener, clients []protocol.Client, rejected *[]*agentcore.ObjectError) (map[string]any, bool, string, error) {

@@ -102,6 +102,7 @@ func TestRoundCompilesInstallsAndDeploysAtMostOnce(t *testing.T) {
 	})
 	saveRuntimeBody(t, store, protocol.StreamRoster, protocol.RosterBody{Clients: []protocol.Client{client}})
 	artifact := testArtifact(`{"inbounds":[]}`)
+	artifact.Assets = []agentcore.Asset{agentcore.NewSourceAsset([]byte("ranges"))}
 	compiler := &compilerStub{artifact: artifact}
 	installer := &installerStub{result: install.Installation{Engine: "xray", Version: "26.7.28", BinaryPath: "/cores/xray/26.7.28/xray"}}
 	supervisor := &supervisorStub{}
@@ -122,7 +123,8 @@ func TestRoundCompilesInstallsAndDeploysAtMostOnce(t *testing.T) {
 	if compiler.calls != 1 || installer.calls != 1 || supervisor.deployCalls != 1 {
 		t.Fatalf("round calls compile/install/deploy = %d/%d/%d, want 1/1/1", compiler.calls, installer.calls, supervisor.deployCalls)
 	}
-	if installer.request.Version != "26.7.28" || installer.request.AcceptRestricted || string(installer.request.CurrentConfiguration) != string(artifact.Config) {
+	if installer.request.Version != "26.7.28" || installer.request.AcceptRestricted || string(installer.request.CurrentConfiguration) != string(artifact.Config) ||
+		!reflect.DeepEqual(installer.request.Assets, artifact.Assets) {
 		t.Fatalf("installer request = %+v", installer.request)
 	}
 	deployment, err := store.CoreDeployment(t.Context())

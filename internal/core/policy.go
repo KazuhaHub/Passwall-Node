@@ -51,6 +51,8 @@ type PlannedRule struct {
 	// Inbounds are the listeners of this compile the rule applies to. Nil means
 	// every inbound.
 	Inbounds []protocol.ListenerKey
+	// Source, set by PlanSourceSets, replaces the rule's own source fields.
+	Source *SourceRef
 }
 
 // PolicyPlan is a validated policy resolved against one roster and the set of

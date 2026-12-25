@@ -303,6 +303,10 @@ func WaitListening(t *testing.T, address string, process *Process) {
 }
 
 func clientConfig(t *testing.T, socksPort, serverPort int) []byte {
+	return clientConfigTo(t, "127.0.0.1", socksPort, serverPort)
+}
+
+func clientConfigTo(t *testing.T, serverHost string, socksPort, serverPort int) []byte {
 	t.Helper()
 	encoded, err := json.Marshal(map[string]any{
 		"log": map[string]any{"loglevel": "warning"},
@@ -312,7 +316,7 @@ func clientConfig(t *testing.T, socksPort, serverPort int) []byte {
 		"outbounds": []any{map[string]any{
 			"tag": "proxy", "protocol": "shadowsocks",
 			"settings": map[string]any{"servers": []any{map[string]any{
-				"address": "127.0.0.1", "port": serverPort,
+				"address": serverHost, "port": serverPort,
 				"method": "2022-blake3-aes-128-gcm", "password": ServerKey + ":" + UserKey,
 			}}},
 		}},
@@ -746,6 +750,16 @@ func StartSOCKSClient(t *testing.T, clientBinary string, serverPort int) int {
 	t.Helper()
 	socksPort := FreePort(t)
 	client := Start(t, clientBinary, "run", "-config", WriteFile(t, "client.json", clientConfig(t, socksPort, serverPort)))
+	WaitListening(t, fmt.Sprintf("127.0.0.1:%d", socksPort), client)
+	return socksPort
+}
+
+// StartSOCKSClientTo is StartSOCKSClient for a server reached at serverHost,
+// which decides the address family the server sees the client come from.
+func StartSOCKSClientTo(t *testing.T, clientBinary, serverHost string, serverPort int) int {
+	t.Helper()
+	socksPort := FreePort(t)
+	client := Start(t, clientBinary, "run", "-config", WriteFile(t, "client.json", clientConfigTo(t, serverHost, socksPort, serverPort)))
 	WaitListening(t, fmt.Sprintf("127.0.0.1:%d", socksPort), client)
 	return socksPort
 }

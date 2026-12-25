@@ -212,10 +212,12 @@ func (s segment) wrap(rule map[string]any, extra []map[string]any) map[string]an
 //     network parts only, and a route rule with no addresses is left out.
 //
 // Without the sniff there is one pass and one name, and nothing is split.
-func (c Compiler) applyRoutes(result *config, plan agentcore.PolicyPlan, groups []agentcore.RouteGroup, sniff bool) (*routedRules, error) {
+func (c Compiler) applyRoutes(result *config, plan agentcore.PolicyPlan, groups []agentcore.RouteGroup, sniff bool, setEntries int) (*routedRules, error) {
 	routed := &routedRules{sniff: sniff, resolve: plan.Resolve == protocol.ResolveOnDemand, ipSets: map[string]bool{},
 		ruleSets: map[string]string{}, seen: map[string]bool{}}
-	entries := 0
+	// The source sets are written once, however many segments name them.
+	routed.failure = routed.budget.AddEntries(setEntries)
+	entries := setEntries
 	for index, group := range groups {
 		if entries += agentcore.EstimateRoutedEntries(plan, group, true, routed.seen); !agentcore.SkipRoutedEstimate && entries > agentcore.MaxRoutedEntries {
 			return nil, agentcore.ListenerError(group.Listeners[0],

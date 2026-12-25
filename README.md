@@ -161,6 +161,38 @@ Caveats worth repeating to an operator:
 - sing-box's `resolve` action exists from 1.11; the core catalog offers only
   1.14 and a test fails if an older release becomes selectable.
 
+### Destination policy: sources by country
+
+A source rule may name countries (`source_countries`, their ranges carried once
+per policy in `countries`), which it unions with `source_cidrs`, and may be
+negated (`source_not`: every source NOT in that set). The node declares
+`policy.source.countries.v1` for both engines. A rule with neither compiles as it
+did before. The core holds each distinct set once and every rule or segment
+refers to it:
+
+- **sing-box** gets an inline rule set. A negated rule is a logical `and` whose
+  source member alone is inverted.
+- **Xray** gets `sourceIP: ["ext:psp-source-<hash>.dat:<set>"]` (or `:!<set>`)
+  and a data file in `geoip.dat` format holding the sets. Xray matches no address
+  of a family a set has no range of, negated or not, so a negated set is given
+  the unspecified address of a missing family; otherwise a negated IPv4-only set
+  would admit every IPv6 source.
+
+The file lives in `runtime/xray/assets/` under the data directory (0600), named
+by the hash of its content. It is written before a configuration is checked or
+started, and `XRAY_LOCATION_ASSET` points the core there **only** for a
+configuration that names such a file. A core is never started when the file is
+missing or does not match its name; the node reports the core degraded and writes
+the file again from the desired configuration on the next convergence. Files that
+neither the current nor the previous configuration names are removed after a
+successful switch. A second copy is kept beside the Xray executable, where an
+agent rolled back to a release without this feature finds it and can still start.
+
+While a country rule is in force, an operator's own `geoip.dat` or `geosite.dat`
+placed beside the Xray executable is not searched, because the asset directory is
+ours; Xray's system-wide locations (`/usr/share/xray` and the like, not on
+Windows) still are.
+
 ### Link probes
 
 An agent that declares `transit.probe.v1` (both engines do) self-tests the lines

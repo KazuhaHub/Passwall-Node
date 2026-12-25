@@ -63,7 +63,10 @@ func (c Compiler) applyRoutes(config *xrayConfig, snapshot agentcore.Snapshot, p
 	// The budget counts what is appended, rule by rule; the estimate below only
 	// refuses the obvious early (see agentcore.EstimateRoutedEntries).
 	var budget agentcore.RouteBudget
-	entries := 0
+	// A source set in a file is counted once, however many segments name it.
+	// It cannot pass the bound alone (see PlanSourceSets).
+	_ = budget.AddEntries(config.setEntries)
+	entries := config.setEntries
 	for index, group := range groups {
 		// Before anything is built: Xray has no shared matcher, so every segment
 		// carries its own copy of the entries.

@@ -56,6 +56,15 @@ func (c Compiler) applyPolicy(config *xrayConfig, snapshot agentcore.Snapshot, s
 	if err := ensureSniffing(config.Inbounds, served, plan); err != nil {
 		return plan, err
 	}
+	if policy := snapshot.DestinationPolicy; policy != nil {
+		file, entries, err := applySourceSets(&plan, policy.Countries)
+		if err != nil {
+			return plan, err
+		}
+		if file != nil {
+			config.assets, config.setEntries = []agentcore.Asset{*file}, entries
+		}
+	}
 	routed := len(transit.Routes) > 0
 	unrouted := transit.Unrouted(served)
 	base := plan.ForBase(unrouted, transit.DefaultExit, routed)
