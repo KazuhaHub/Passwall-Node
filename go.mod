@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
-	github.com/KazuhaHub/passwall-protocol v0.11.0
+	github.com/KazuhaHub/passwall-protocol v0.12.0
 	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
