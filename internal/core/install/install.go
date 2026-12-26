@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/KazuhaHub/passwall-node/v4/corecatalog"
+	agentcore "github.com/KazuhaHub/passwall-node/v4/internal/core"
 )
 
 const (
@@ -41,6 +42,8 @@ type Request struct {
 	Version              string
 	AcceptRestricted     bool
 	CurrentConfiguration []byte
+	// Assets are the files CurrentConfiguration names (see agentcore.Asset).
+	Assets []agentcore.Asset
 }
 
 type Installation struct {
@@ -54,7 +57,7 @@ type Installation struct {
 type Resolver func(engine, version string) (corecatalog.Release, error)
 
 type BinaryVerifier interface {
-	Verify(context.Context, string, string, string, []byte) error
+	Verify(context.Context, string, string, string, []byte, []agentcore.Asset) error
 }
 
 type Options struct {
@@ -216,7 +219,7 @@ func (i *Installer) Install(ctx context.Context, request Request) (Installation,
 		Release: release,
 	}
 	if _, err := os.Stat(finalDir); err == nil {
-		return i.verifyExisting(ctx, result, request.CurrentConfiguration)
+		return i.verifyExisting(ctx, result, request)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Installation{}, fmt.Errorf("inspect installed core: %w", err)
 	}
@@ -238,7 +241,7 @@ func (i *Installer) Install(ctx context.Context, request Request) (Installation,
 	if err != nil {
 		return Installation{}, err
 	}
-	if err := i.verifier.Verify(ctx, engine, binaryPath, release.Version, request.CurrentConfiguration); err != nil {
+	if err := i.verifier.Verify(ctx, engine, binaryPath, release.Version, request.CurrentConfiguration, request.Assets); err != nil {
 		return Installation{}, fmt.Errorf("verify downloaded %s %s: %w", engine, release.Version, err)
 	}
 	if err := os.Remove(archivePath); err != nil {
@@ -253,7 +256,7 @@ func (i *Installer) Install(ctx context.Context, request Request) (Installation,
 	}
 	if err := os.Rename(stagingDir, finalDir); err != nil {
 		if _, statErr := os.Stat(finalDir); statErr == nil {
-			if existing, verifyErr := i.verifyExisting(ctx, result, request.CurrentConfiguration); verifyErr == nil {
+			if existing, verifyErr := i.verifyExisting(ctx, result, request); verifyErr == nil {
 				return existing, nil
 			}
 		}
@@ -263,6 +266,18 @@ func (i *Installer) Install(ctx context.Context, request Request) (Installation,
 		return Installation{}, fmt.Errorf("sync core versions directory: %w", err)
 	}
 	return result, nil
+}
+
+// SweepLeftovers removes the source set directories that an interrupted
+// verification left beside a core. Call it before anything uses the installer.
+func (i *Installer) SweepLeftovers() {
+	versions := filepath.Join(i.rootDir, "*", "versions", "*")
+	for _, pattern := range []string{versions, filepath.Join(versions, "*")} {
+		leftovers, _ := filepath.Glob(filepath.Join(pattern, ".verify-assets-*"))
+		for _, leftover := range leftovers {
+			_ = os.RemoveAll(leftover)
+		}
+	}
 }
 
 // AssetFor is the asset of release this installer would install: the one for
@@ -321,7 +336,7 @@ func detectLibc(goos, root string) string {
 // be one this release lists for this OS and architecture, its binary still has
 // to match the digest recorded at install time, and the verifier still has to
 // execute it here — so a variant this host cannot run fails as before.
-func (i *Installer) verifyExisting(ctx context.Context, installation Installation, config []byte) (Installation, error) {
+func (i *Installer) verifyExisting(ctx context.Context, installation Installation, request Request) (Installation, error) {
 	installed, err := ReadRecord(filepath.Dir(installation.MetadataPath))
 	if err != nil {
 		return Installation{}, fmt.Errorf("verify existing core metadata: %w", err)
@@ -341,7 +356,7 @@ func (i *Installer) verifyExisting(ctx context.Context, installation Installatio
 	if digest != installed.BinarySHA256 {
 		return Installation{}, errors.New("existing core binary digest does not match its installation metadata")
 	}
-	if err := i.verifier.Verify(ctx, installation.Engine, installation.BinaryPath, installation.Version, config); err != nil {
+	if err := i.verifier.Verify(ctx, installation.Engine, installation.BinaryPath, installation.Version, request.CurrentConfiguration, request.Assets); err != nil {
 		return Installation{}, fmt.Errorf("verify existing %s %s: %w", installation.Engine, installation.Version, err)
 	}
 	return installation, nil
@@ -609,7 +624,7 @@ func secureHTTPClient(base *http.Client) *http.Client {
 
 type execVerifier struct{ timeout time.Duration }
 
-func (v execVerifier) Verify(ctx context.Context, engine, binaryPath, wantVersion string, config []byte) error {
+func (v execVerifier) Verify(ctx context.Context, engine, binaryPath, wantVersion string, config []byte, assets []agentcore.Asset) error {
 	versionCtx, cancel := context.WithTimeout(ctx, v.timeout)
 	defer cancel()
 	output, err := boundedCommand(versionCtx, binaryPath, "version")
@@ -645,7 +660,22 @@ func (v execVerifier) Verify(ctx context.Context, engine, binaryPath, wantVersio
 	if err != nil {
 		return err
 	}
-	output, err = boundedCommand(checkCtx, binaryPath, checkArgs...)
+	var environ []string
+	if names := agentcore.ReferencedAssets(config); len(names) != 0 {
+		assetDirectory, err := os.MkdirTemp(filepath.Dir(binaryPath), ".verify-assets-*")
+		if err != nil {
+			return fmt.Errorf("create core verification asset directory: %w", err)
+		}
+		defer os.RemoveAll(assetDirectory)
+		if err := agentcore.WriteAssets(assetDirectory, assets); err != nil {
+			return err
+		}
+		if err := agentcore.CheckAssets(assetDirectory, names); err != nil {
+			return err
+		}
+		environ = agentcore.AssetEnvironment(os.Environ(), assetDirectory)
+	}
+	output, err = boundedCommandEnv(checkCtx, environ, binaryPath, checkArgs...)
 	if err != nil {
 		return fmt.Errorf("validate current core config: %w: %s", err, output)
 	}
@@ -653,7 +683,13 @@ func (v execVerifier) Verify(ctx context.Context, engine, binaryPath, wantVersio
 }
 
 func boundedCommand(ctx context.Context, path string, arguments ...string) (string, error) {
+	return boundedCommandEnv(ctx, nil, path, arguments...)
+}
+
+// boundedCommandEnv is boundedCommand with an environment; nil inherits ours.
+func boundedCommandEnv(ctx context.Context, environ []string, path string, arguments ...string) (string, error) {
 	command := exec.CommandContext(ctx, path, arguments...)
+	command.Env = environ
 	buffer := &boundedBuffer{remaining: maxCommandOutput}
 	command.Stdout = buffer
 	command.Stderr = buffer

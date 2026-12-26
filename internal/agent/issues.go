@@ -34,6 +34,13 @@ const (
 	// with the route rule (transit.route.v1). Fail closed; the key is the
 	// listener and the detail names the rules and routes.
 	LocalIssueRoutePolicyApproximate LocalIssueKind = "route_policy_approximate"
+	// LocalIssueSourceRuleSpoofable: source rules are enforced on a listener
+	// whose clients can set the address they judge. The key is the listener.
+	LocalIssueSourceRuleSpoofable LocalIssueKind = "source_rule_spoofable"
+	// LocalIssueSourceSetFileFailed: a source set file of the running
+	// configuration, or its copy for an older release, could not be restored.
+	// Retried on every convergence.
+	LocalIssueSourceSetFileFailed LocalIssueKind = "source_set_file_failed"
 	// LocalIssueHostTelemetryFailed reports a whole-collection failure. A single
 	// unreadable SECTION is not this: it is an Unavailable token on the sample
 	// itself, because a container that can never read conntrack would otherwise

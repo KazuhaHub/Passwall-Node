@@ -28,6 +28,12 @@ const (
 	currentConfigName  = "current.json"
 	previousConfigName = "previous.json"
 	maxCommandOutput   = 64 << 10
+	// assetDirectoryName holds, under the state directory, the files that the
+	// current and previous configurations name (see agentcore.Asset).
+	// assetCheckPattern is where a candidate's files stand while it is checked,
+	// so that checking one changes nothing.
+	assetDirectoryName = "assets"
+	assetCheckPattern  = ".assets-check-*"
 )
 
 // ErrCandidateRejected means the core's own configuration check ran to
@@ -51,6 +57,11 @@ type Options struct {
 	CheckTimeout time.Duration
 	StartGrace   time.Duration
 	StopTimeout  time.Duration
+	// CopyDirectories lists the directories of installed cores that may hold a
+	// copy of source set files (see handleApply); copies no configuration of
+	// theirs needs are removed from them after a switch. Nil means only the
+	// running core's own directory is ever cleaned.
+	CopyDirectories func() []string
 	// Events records core lifecycle transitions for a later diagnostic. NIL
 	// RECORDS NOTHING, which is what a build without one should do.
 	Events nodeevent.Recorder
@@ -78,6 +89,10 @@ type Options struct {
 	InitialConfigDigest        string
 	Now                        func() time.Time
 }
+
+// AssetDirectory is where a supervisor with this state directory keeps the
+// files its stored configurations name.
+func AssetDirectory(stateDir string) string { return filepath.Join(stateDir, assetDirectoryName) }
 
 // Command describes one engine's stable CLI contract. Keeping it behind a
 // resolver makes an engine switch change the binary and its invocation as one
@@ -108,6 +123,7 @@ type Supervisor struct {
 	options Options
 
 	applyMu      sync.Mutex
+	keeper       agentcore.AssetKeeper
 	mu           sync.RWMutex
 	status       agentcore.Status
 	started      bool
@@ -118,6 +134,8 @@ type Supervisor struct {
 	apply        chan applyRequest
 	activeEngine string
 	activeBinary string
+	// assets are the files of the current configuration, under mu.
+	assets []agentcore.Asset
 	// handle names the running core for host telemetry. It is set once a start
 	// has survived its grace period and cleared wherever the child is known to
 	// be gone.
@@ -186,6 +204,11 @@ func NewSupervisor(options Options) (*Supervisor, error) {
 	}
 	if options.Now == nil {
 		options.Now = time.Now
+	}
+	// A check that was killed leaves its directory behind.
+	leftovers, _ := filepath.Glob(filepath.Join(options.StateDir, assetCheckPattern))
+	for _, leftover := range leftovers {
+		_ = os.RemoveAll(leftover)
 	}
 	return &Supervisor{
 		options: options,
@@ -278,7 +301,7 @@ func (s *Supervisor) Validate(ctx context.Context, deployment agentcore.Deployme
 		return err
 	}
 	defer os.Remove(candidate)
-	return s.validateCandidate(ctx, deployment.Engine, deployment.BinaryPath, candidate)
+	return s.validateCandidate(ctx, deployment, candidate)
 }
 
 func (s *Supervisor) deployLocked(ctx context.Context, deployment agentcore.Deployment) error {
@@ -293,7 +316,7 @@ func (s *Supervisor) deployLocked(ctx context.Context, deployment agentcore.Depl
 		return err
 	}
 	defer os.Remove(candidate)
-	if err := s.validateCandidate(ctx, deployment.Engine, deployment.BinaryPath, candidate); err != nil {
+	if err := s.validateCandidate(ctx, deployment, candidate); err != nil {
 		return err
 	}
 	request := applyRequest{ctx: ctx, deployment: deployment, candidate: candidate, done: make(chan error, 1)}
@@ -356,6 +379,8 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 		}
 	} else if len(config) != 0 {
 		s.setDigest(current.Digest)
+		current.Assets = s.loadAssets(current.Config, currentBinary)
+		s.holdAssets(current.Assets)
 	}
 
 	var child *managedProcess
@@ -371,7 +396,7 @@ func (s *Supervisor) Run(ctx context.Context) (runErr error) {
 	var childSince time.Time
 	for {
 		if child == nil && len(current.Config) != 0 {
-			started, startErr := s.start(ctx, ctx, currentEngine, currentBinary, configPath)
+			started, startErr := s.start(ctx, ctx, currentEngine, currentBinary, configPath, current)
 			if startErr == nil {
 				child = started
 				childSince = s.options.Now()
@@ -505,16 +530,33 @@ func (s *Supervisor) handleApply(
 	configPath string,
 ) (agentcore.Artifact, string, string, string, *managedProcess) {
 	finish := func(err error) (agentcore.Artifact, string, string, string, *managedProcess) {
+		s.holdAssets(current.Assets)
 		request.done <- err
 		return current, currentEngine, currentBinary, currentVersion, child
 	}
 	deployment := request.deployment
+	// Before anything else, and before the early return: the data is here, so a
+	// file lost or damaged under a running core is put back now.
+	if err := agentcore.WriteAssets(s.assetDirectory(), deployment.Artifact.Assets); err != nil {
+		return finish(err)
+	}
+	// A SECOND COPY BESIDE THE CORE, where Xray looks when it is given no
+	// directory. An agent rolled back to a release from before source sets
+	// checks the stored compiled configuration with the core BEFORE it reads
+	// any policy, without XRAY_LOCATION_ASSET; a core that cannot open the file
+	// then fails that check, which is fatal, on every start. With the copy it
+	// starts, keeps enforcing the rule, and refuses the new policy fields when
+	// it next compiles. A failure here is reported by EnsureAssets, which the
+	// runtime calls after every deployment and convergence.
+	_ = agentcore.WriteAssets(filepath.Dir(deployment.BinaryPath), deployment.Artifact.Assets)
 	if deployment.Artifact.Digest == current.Digest && deployment.Engine == currentEngine && deployment.BinaryPath == currentBinary &&
 		deployment.Version == currentVersion && child != nil {
+		current.Assets = deployment.Artifact.Assets
 		return finish(nil)
 	}
 	oldConfig := append([]byte(nil), current.Config...)
 	oldDigest := current.Digest
+	oldAssets := current.Assets
 	oldEngine := currentEngine
 	oldBinary := currentBinary
 	oldVersion := currentVersion
@@ -528,7 +570,7 @@ func (s *Supervisor) handleApply(
 			if rollbackErr := restoreConfig(s.options.StateDir, oldConfig); rollbackErr != nil {
 				err = errors.Join(err, fmt.Errorf("restore previous config: %w", rollbackErr))
 			}
-			current = agentcore.Artifact{Config: oldConfig, Digest: oldDigest}
+			current = agentcore.Artifact{Config: oldConfig, Digest: oldDigest, Assets: oldAssets}
 			currentEngine = oldEngine
 			currentBinary = oldBinary
 			currentVersion = oldVersion
@@ -538,7 +580,7 @@ func (s *Supervisor) handleApply(
 		}
 		child = nil
 	}
-	started, err := s.start(runCtx, request.ctx, deployment.Engine, deployment.BinaryPath, configPath)
+	started, err := s.start(runCtx, request.ctx, deployment.Engine, deployment.BinaryPath, configPath, current)
 	if err == nil {
 		child = started
 		currentEngine = deployment.Engine
@@ -546,6 +588,7 @@ func (s *Supervisor) handleApply(
 		currentVersion = deployment.Version
 		s.setDeployment(currentEngine, currentBinary, currentVersion, current.Digest)
 		s.setRunning("")
+		s.pruneAssets(deployment.BinaryPath, current.Config)
 		return finish(nil)
 	}
 
@@ -557,13 +600,13 @@ func (s *Supervisor) handleApply(
 		s.setDegraded(applyErr.Error())
 		return finish(applyErr)
 	}
-	current = agentcore.Artifact{Config: oldConfig, Digest: oldDigest}
+	current = agentcore.Artifact{Config: oldConfig, Digest: oldDigest, Assets: oldAssets}
 	currentEngine = oldEngine
 	currentBinary = oldBinary
 	currentVersion = oldVersion
 	s.setDigest(oldDigest)
 	if len(oldConfig) != 0 {
-		rolledBack, rollbackErr := s.start(runCtx, runCtx, oldEngine, oldBinary, configPath)
+		rolledBack, rollbackErr := s.start(runCtx, runCtx, oldEngine, oldBinary, configPath, current)
 		if rollbackErr != nil {
 			applyErr = errors.Join(applyErr, fmt.Errorf("start rollback core config: %w", rollbackErr))
 		} else {
@@ -574,8 +617,97 @@ func (s *Supervisor) handleApply(
 	return finish(applyErr)
 }
 
-func (s *Supervisor) validateCandidate(ctx context.Context, engine, binary, path string) error {
-	commandSpec, err := resolveCommand(s.options.Commands, engine)
+// EnsureAssets implements agentcore.Supervisor. The copy beside the core is
+// restored too, and a failure to write it is returned like any other.
+func (s *Supervisor) EnsureAssets(context.Context) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	s.mu.RLock()
+	assets, binary := s.assets, s.activeBinary
+	s.mu.RUnlock()
+	if len(assets) == 0 {
+		return nil
+	}
+	var failed []error
+	if err := s.keeper.Keep(s.assetDirectory(), assets); err != nil {
+		failed = append(failed, fmt.Errorf("source set file: %w", err))
+	}
+	if err := s.keeper.Keep(filepath.Dir(binary), assets); err != nil {
+		failed = append(failed, fmt.Errorf("source set file copy beside the core: %w", err))
+	}
+	return errors.Join(failed...)
+}
+
+func (s *Supervisor) holdAssets(assets []agentcore.Asset) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.assets = assets
+}
+
+// loadAssets reads the data of the files a configuration from disk names, from
+// the state directory or else the copy beside the core. Nil when neither is
+// intact; the start then fails for the missing file.
+func (s *Supervisor) loadAssets(config []byte, binary string) []agentcore.Asset {
+	names := agentcore.ReferencedAssets(config)
+	if len(names) == 0 {
+		return nil
+	}
+	for _, directory := range []string{s.assetDirectory(), filepath.Dir(binary)} {
+		if assets, err := agentcore.LoadAssets(directory, names); err == nil {
+			return assets
+		}
+	}
+	return nil
+}
+
+func (s *Supervisor) assetDirectory() string {
+	return AssetDirectory(s.options.StateDir)
+}
+
+// pruneAssets drops the files neither stored configuration names. If the
+// previous one cannot be read, nothing is removed.
+func (s *Supervisor) pruneAssets(binary string, current []byte) {
+	previous, err := readRegularFile(filepath.Join(s.options.StateDir, previousConfigName))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	agentcore.PruneAssets(s.assetDirectory(), current, previous)
+	beside := filepath.Dir(binary)
+	agentcore.PruneAssets(beside, current, previous)
+	if s.options.CopyDirectories == nil {
+		return
+	}
+	// Copies serve only the configuration an agent would start from, which the
+	// running core's directory holds: other versions' directories, and every
+	// Xray one once the node runs sing-box, need none.
+	for _, directory := range s.options.CopyDirectories() {
+		if directory != beside {
+			agentcore.PruneAssets(directory)
+		}
+	}
+}
+
+// withAssets gives command the files artifact's configuration names, written
+// from the artifact if it carries them and verified either way. A
+// configuration that names none keeps the environment it always had.
+func withAssets(command *exec.Cmd, directory string, artifact agentcore.Artifact) error {
+	names := agentcore.ReferencedAssets(artifact.Config)
+	if len(names) == 0 {
+		return nil
+	}
+	if err := agentcore.WriteAssets(directory, artifact.Assets); err != nil {
+		return err
+	}
+	if err := agentcore.CheckAssets(directory, names); err != nil {
+		return err
+	}
+	command.Env = agentcore.AssetEnvironment(os.Environ(), directory)
+	return nil
+}
+
+func (s *Supervisor) validateCandidate(ctx context.Context, deployment agentcore.Deployment, path string) error {
+	binary := deployment.BinaryPath
+	commandSpec, err := resolveCommand(s.options.Commands, deployment.Engine)
 	if err != nil {
 		return err
 	}
@@ -583,6 +715,18 @@ func (s *Supervisor) validateCandidate(ctx context.Context, engine, binary, path
 	defer cancel()
 	command := exec.CommandContext(checkCtx, binary, commandSpec.ValidateArgs(path)...)
 	configureCommand(command)
+	if len(agentcore.ReferencedAssets(deployment.Artifact.Config)) != 0 {
+		scratch, err := os.MkdirTemp(s.options.StateDir, assetCheckPattern)
+		if err != nil {
+			return fmt.Errorf("create asset check directory: %w", err)
+		}
+		defer os.RemoveAll(scratch)
+		// A missing file is this node's fault, not the configuration's, so it
+		// is reported before the core can reject anything.
+		if err := withAssets(command, scratch, deployment.Artifact); err != nil {
+			return fmt.Errorf("validate core config: %w", err)
+		}
+	}
 	output := &limitBuffer{remaining: maxCommandOutput}
 	command.Stdout = output
 	command.Stderr = output
@@ -601,7 +745,7 @@ func (s *Supervisor) validateCandidate(ctx context.Context, engine, binary, path
 	return nil
 }
 
-func (s *Supervisor) start(runCtx, waitCtx context.Context, engine, binary, configPath string) (*managedProcess, error) {
+func (s *Supervisor) start(runCtx, waitCtx context.Context, engine, binary, configPath string, artifact agentcore.Artifact) (*managedProcess, error) {
 	commandSpec, err := resolveCommand(s.options.Commands, engine)
 	if err != nil {
 		return nil, err
@@ -611,6 +755,10 @@ func (s *Supervisor) start(runCtx, waitCtx context.Context, engine, binary, conf
 	configureCommand(command)
 	command.Stdout = s.options.Stdout
 	command.Stderr = s.options.Stderr
+	// Fail closed: a core is never started without a file its rules need.
+	if err := withAssets(command, s.assetDirectory(), artifact); err != nil {
+		return nil, err
+	}
 	if err := command.Start(); err != nil {
 		return nil, err
 	}

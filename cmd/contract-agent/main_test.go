@@ -110,6 +110,9 @@ func requireStatus(t *testing.T, report protocol.NodeReport, want *protocol.Poli
 	if !slices.Contains(report.Capabilities, protocol.CapabilityDestinationResolve) {
 		t.Fatalf("capabilities %v do not declare %s", report.Capabilities, protocol.CapabilityDestinationResolve)
 	}
+	if !slices.Contains(report.Capabilities, protocol.CapabilitySourceCountries) {
+		t.Fatalf("capabilities %v do not declare %s", report.Capabilities, protocol.CapabilitySourceCountries)
+	}
 	// It has no audit receiver, so it must not declare what it cannot keep.
 	for _, capability := range []string{protocol.CapabilityAuditHits, protocol.CapabilityAuditHitsEgress, protocol.CapabilityAuditUsage} {
 		if slices.Contains(report.Capabilities, capability) {

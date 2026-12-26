@@ -68,10 +68,16 @@ import (
 // once the egress split has run on the rest. A rule scoped to exits
 // (DestinationRule.Exits) applies here only to the listeners whose default exit
 // is one of them. A nil policy is allowed when there are routes.
-func (c Compiler) applyPolicy(result *config, snapshot agentcore.Snapshot, served []protocol.ListenerKey, transit agentcore.TransitPlan) error {
+func (c Compiler) applyPolicy(result *config, snapshot agentcore.Snapshot, served []protocol.ListenerKey, transit agentcore.TransitPlan) (agentcore.PolicyPlan, error) {
 	plan, err := agentcore.PlanPolicy(snapshot.DestinationPolicy, snapshot.Clients, served, singboxUsername)
 	if err != nil {
-		return err
+		return plan, err
+	}
+	setEntries := 0
+	if policy := snapshot.DestinationPolicy; policy != nil {
+		if setEntries, err = applySourceSets(result, &plan, policy.Countries); err != nil {
+			return plan, err
+		}
 	}
 	routed := len(transit.Routes) > 0
 	unrouted := transit.Unrouted(served)
@@ -97,12 +103,12 @@ func (c Compiler) applyPolicy(result *config, snapshot agentcore.Snapshot, serve
 	}
 	if routed {
 		var err error
-		if result.routed, err = c.applyRoutes(result, plan, transit.RouteGroups(served), sniff); err != nil {
-			return err
+		if result.routed, err = c.applyRoutes(result, plan, transit.RouteGroups(served), sniff, setEntries); err != nil {
+			return plan, err
 		}
 	}
 	result.Route["rules"] = rules
-	return nil
+	return plan, nil
 }
 
 // insertResolve puts one {"action":"resolve"} immediately before the first rule,
@@ -341,7 +347,7 @@ func policyRule(planned agentcore.PlannedRule) map[string]any {
 	if len(rule.Protocols) > 0 {
 		out["protocol"] = rule.Protocols
 	}
-	return out
+	return matchSource(out, planned.Source)
 }
 
 // splitPorts reads a validated port list. sing-box takes single ports as

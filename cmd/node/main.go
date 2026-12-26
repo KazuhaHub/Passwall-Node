@@ -175,15 +175,21 @@ func run(arguments []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	initial, err := prepareInitialCore(ctx, store, installer, coreRoot)
+	installer.SweepLeftovers()
+	// Preserve the v1 on-disk location across the multi-core upgrade. The
+	// directory name is legacy-only; its contents are core-neutral artifacts.
+	stateDir := filepath.Join(parsed.DataDir, "runtime", "xray")
+	initial, err := prepareInitialCore(ctx, store, installer, coreRoot, process.AssetDirectory(stateDir))
 	if err != nil {
 		return err
 	}
 	supervisor, err := process.NewSupervisor(process.Options{
 		Engine: initial.Engine, Binary: initial.BinaryPath, Version: initial.Version,
-		// Preserve the v1 on-disk location across the multi-core upgrade. The
-		// directory name is legacy-only; its contents are core-neutral artifacts.
-		StateDir: filepath.Join(parsed.DataDir, "runtime", "xray"),
+		StateDir: stateDir,
+		CopyDirectories: func() []string {
+			directories, _ := filepath.Glob(install.VersionDir(coreRoot, "xray", "*"))
+			return directories
+		},
 		Commands: coreCommand,
 		Stdout:   stdout, Stderr: stderr,
 		Events:                     eventRing,
@@ -470,6 +476,11 @@ func engineCapabilities(base func() []string, engine func() string) func() []str
 // "on every engine this agent runs", which is why the sing-box compiler could
 // not be left out of the release.
 //
+// policy.source.countries.v1 is among them for the same reasons: both compilers
+// take a source rule's countries and its negation (Xray through a data file it
+// is given, sing-box through an inline rule set), so it too means "on every
+// engine this agent runs".
+//
 // transit.forward.v1 and transit.link.v1 are always among them: both engines
 // relay forwards and run links, and both measure them: Xray from its
 // statistics, sing-box from its connection ledger (a relayed connection is
@@ -501,7 +512,7 @@ func engineCapabilities(base func() []string, engine func() string) func() []str
 // hit's egress off the outbound tag, and which hits carry it is up to the
 // policy (audit_egress), which PSP sets only for an Xray entry with egress.
 func staticCapabilities(hostTelemetry, auditHits bool) []string {
-	capabilities := []string{protocol.CapabilityDestinationPolicy, protocol.CapabilityDestinationGroups, protocol.CapabilityDestinationResolve, protocol.CapabilityTransitForward, protocol.CapabilityTransitLink, protocol.CapabilityTransitProbe, protocol.CapabilityTransitRoute, protocol.CapabilitySyncGzip}
+	capabilities := []string{protocol.CapabilityDestinationPolicy, protocol.CapabilityDestinationGroups, protocol.CapabilityDestinationResolve, protocol.CapabilitySourceCountries, protocol.CapabilityTransitForward, protocol.CapabilityTransitLink, protocol.CapabilityTransitProbe, protocol.CapabilityTransitRoute, protocol.CapabilitySyncGzip}
 	if hostTelemetry {
 		// The Linux collector always installs the link address lookup, and a
 		// failed lookup is reported per sample with network.addresses, so the
@@ -645,7 +656,7 @@ type initialCore struct {
 	ConfigDigest string
 }
 
-func prepareInitialCore(ctx context.Context, store state.Store, installer *install.Installer, root string) (initialCore, error) {
+func prepareInitialCore(ctx context.Context, store state.Store, installer *install.Installer, root, assetDirectory string) (initialCore, error) {
 	deployment, err := store.CoreDeployment(ctx)
 	if errors.Is(err, state.ErrNotFound) {
 		release, resolveErr := corecatalog.Recommended("xray")
@@ -669,10 +680,11 @@ func prepareInitialCore(ctx context.Context, store state.Store, installer *insta
 	if err != nil {
 		return initialCore{}, fmt.Errorf("resolve last confirmed core deployment: %w", err)
 	}
+	config, assets := storedConfiguration(deployment.Artifact, assetDirectory)
 	installed, err := installer.Install(ctx, install.Request{
 		Engine: deployment.Engine, Version: deployment.Version,
 		AcceptRestricted:     release.RequiresConfirmation,
-		CurrentConfiguration: deployment.Artifact,
+		CurrentConfiguration: config, Assets: assets,
 	})
 	if err != nil {
 		return initialCore{}, fmt.Errorf("verify last confirmed core installation: %w", err)
@@ -681,6 +693,21 @@ func prepareInitialCore(ctx context.Context, store state.Store, installer *insta
 		Engine: installed.Engine, Version: installed.Version,
 		BinaryPath: installed.BinaryPath, ConfigDigest: deployment.ConfigDigest,
 	}, nil
+}
+
+// storedConfiguration is what the last confirmed configuration can be checked
+// with at start: itself and its files, or nothing when a file is gone or
+// damaged.
+func storedConfiguration(config []byte, assetDirectory string) ([]byte, []agentcore.Asset) {
+	names := agentcore.ReferencedAssets(config)
+	if len(names) == 0 {
+		return config, nil
+	}
+	assets, err := agentcore.LoadAssets(assetDirectory, names)
+	if err != nil {
+		return nil, nil
+	}
+	return config, assets
 }
 
 func coreCommand(engine string) (process.Command, error) {

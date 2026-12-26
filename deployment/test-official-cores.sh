@@ -9,10 +9,10 @@ go test -json -count=1 -timeout=10m ./internal/core/install \
   -run '^TestOfficial(Xray|SingBox)InstallIntegration$' \
   | tee "$results"
 go test -json -count=1 -timeout=10m ./internal/core/xray \
-  -run '^(TestCompilerArtifactPassesPinnedXrayValidation|TestCompilerPolicyArtifactPassesPinnedXrayValidation|TestPolicyEnforcedByRealXray|TestRealXrayCountsUsageByDomainByIPAndThroughAnAllowRule|TestRealXrayCountsAnExemptAccountsUsage|TestRealXrayCountsBulkConnectionsWithNothingUnmatched)$' \
+  -run '^(TestCompilerArtifactPassesPinnedXrayValidation|TestCompilerPolicyArtifactPassesPinnedXrayValidation|TestPolicyEnforcedByRealXray|TestSourceCountriesEnforcedByRealXray|TestRealXrayCountsUsageByDomainByIPAndThroughAnAllowRule|TestRealXrayCountsAnExemptAccountsUsage|TestRealXrayCountsBulkConnectionsWithNothingUnmatched)$' \
   | tee -a "$results"
 go test -json -count=1 -timeout=5m ./internal/core/singbox \
-  -run '^(TestCompilerArtifactPassesPinnedSingBoxValidation|TestCompilerPolicyArtifactPassesPinnedSingBoxValidation|TestPolicyEnforcedByRealSingBox|TestDaemonAPIWireCompatibilityWithPinnedSingBox|TestRealityHandshakeMatrix)$' \
+  -run '^(TestCompilerArtifactPassesPinnedSingBoxValidation|TestCompilerPolicyArtifactPassesPinnedSingBoxValidation|TestPolicyEnforcedByRealSingBox|TestSourceCountriesEnforcedByRealSingBox|TestDaemonAPIWireCompatibilityWithPinnedSingBox|TestRealityHandshakeMatrix)$' \
   | tee -a "$results"
 go run ./deployment/coreacceptance check \
   --results "$results"

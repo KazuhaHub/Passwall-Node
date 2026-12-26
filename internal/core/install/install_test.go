@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/KazuhaHub/passwall-node/v4/corecatalog"
+	agentcore "github.com/KazuhaHub/passwall-node/v4/internal/core"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -32,7 +33,7 @@ type verifierStub struct {
 	want    string
 }
 
-func (v *verifierStub) Verify(_ context.Context, engine, path, version string, config []byte) error {
+func (v *verifierStub) Verify(_ context.Context, engine, path, version string, config []byte, _ []agentcore.Asset) error {
 	v.calls++
 	v.engine = engine
 	v.version = version

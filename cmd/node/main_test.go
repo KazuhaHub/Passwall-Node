@@ -155,6 +155,9 @@ func TestStaticCapabilitiesAlwaysDeclareTheDestinationPolicy(t *testing.T) {
 		if !slices.Contains(capabilities, protocol.CapabilityDestinationResolve) {
 			t.Fatalf("host telemetry %v: capabilities %v lack %s", hostTelemetry, capabilities, protocol.CapabilityDestinationResolve)
 		}
+		if !slices.Contains(capabilities, protocol.CapabilitySourceCountries) {
+			t.Fatalf("host telemetry %v: capabilities %v lack %s", hostTelemetry, capabilities, protocol.CapabilitySourceCountries)
+		}
 		if got := slices.Contains(capabilities, protocol.CapabilityHostTelemetry); got != hostTelemetry {
 			t.Fatalf("host telemetry %v: capabilities %v", hostTelemetry, capabilities)
 		}

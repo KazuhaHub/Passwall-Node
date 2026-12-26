@@ -32,6 +32,10 @@ type Snapshot struct {
 type Artifact struct {
 	Config []byte
 	Digest string
+	// Assets are the files Config references, which must be beside it wherever
+	// it is checked or run. Config names them by their content, so Digest
+	// covers them too.
+	Assets []Asset
 	// Issues are conditions the compile found that do not stop the deployment
 	// but that the operator must be told about. They are not part of Config or
 	// Digest.
@@ -152,6 +156,9 @@ type Supervisor interface {
 	// Validate runs the core's own check on a candidate without deploying it,
 	// leaving the running core and the status untouched.
 	Validate(context.Context, Deployment) error
+	// EnsureAssets puts back the files of the configuration the core is to run,
+	// where they are lost or damaged, without touching the core.
+	EnsureAssets(context.Context) error
 	Status() Status
 	// ProcessHandle reports the identity of the core currently running under
 	// this supervisor. False means no core is running — a business state that a
